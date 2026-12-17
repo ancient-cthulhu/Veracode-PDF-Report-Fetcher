@@ -93,6 +93,7 @@ Every switch is sent explicitly, so the report never depends on API defaults. `-
 |---|---|
 | Monthly pack for leadership | `--collection "<name>" --preset executive --severity high` |
 | Hand developers their backlog | `--team <team> --preset developer --all-findings` |
-| Audit of mitigation decisions | `--match "*" --preset mitigations --scanned-within 365d` |
+| Review mitigation decisions | `--match "*" --preset mitigations --scanned-within 365d` |
+| Evidence for an audit | `--collection "<name>" --preset audit` |
 | Report only if the policy scan just finished (in a pipeline, after the scan step) | `--app "<name>" --scanned-within 3h` |
 | Check a selection before a big run | add `--dry-run` |

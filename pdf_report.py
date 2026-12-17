@@ -9,6 +9,7 @@ import os
 import random
 import re
 import sys
+import textwrap
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -35,14 +36,14 @@ REGION_ALIASES = {"us": "us", "commercial": "us", "eu": "eu", "european": "eu", 
 
 SECTIONS: Dict[str, Tuple[str, str]] = {
     "summary": ("executive_summary", "Executive summary"),
-    "policy": ("policy_evaluation", "Policy evaluation"),
-    "findings-summary": ("findings_summary", "Summary list of findings"),
+    "policy": ("policy_evaluation", "Policy evaluation (pass or fail)"),
+    "findings-summary": ("findings_summary", "Findings list"),
     "findings-details": ("findings_details", "Details for each finding"),
-    "flaw-categories": ("flaw_category_details", "Veracode flaw category descriptions"),
-    "sca-details": ("sca_vulnerability_details", "SCA vulnerability details"),
-    "changes": ("changes_from_last_scan", "Scan configuration changes since the last scan"),
-    "static-details": ("static_scan_details", "Static scan configuration"),
-    "dynamic-details": ("dynamic_scan_details", "Dynamic scan configuration"),
+    "flaw-categories": ("flaw_category_details", "Flaw category descriptions"),
+    "sca-details": ("sca_vulnerability_details", "Open-source (SCA) vulnerability details"),
+    "changes": ("changes_from_last_scan", "Changes since the last scan"),
+    "static-details": ("static_scan_details", "Static scan details"),
+    "dynamic-details": ("dynamic_scan_details", "Dynamic scan details"),
     "pentest": ("penetration_test_summary", "Manual penetration test summary"),
     "proposed-mitigations": ("proposed_mitigated_findings", "Findings with proposed mitigations"),
     "approved-mitigations": ("approved_mitigated_findings", "Findings with approved mitigations"),
@@ -51,15 +52,23 @@ SECTIONS: Dict[str, Tuple[str, str]] = {
 }
 
 PRESETS: Dict[str, Tuple[List[str], str]] = {
-    "full": (list(SECTIONS), "Every section"),
-    "executive": (["summary", "policy", "findings-summary"], "Executive summary, policy evaluation, findings list"),
+    "full": (list(SECTIONS), "Everything (all 14 sections)"),
+    "executive": (
+        ["summary", "policy", "findings-summary"],
+        "For leadership: policy pass/fail and the findings list",
+    ),
     "developer": (
-        ["findings-summary", "findings-details", "flaw-categories", "sca-details", "changes"],
-        "Findings list and details, flaw categories, SCA details, scan changes",
+        ["summary", "policy", "findings-summary", "findings-details", "flaw-categories", "sca-details"],
+        "For developers: policy pass/fail, then every finding in detail",
     ),
     "mitigations": (
         ["summary", "policy", "proposed-mitigations", "approved-mitigations", "rejected-mitigations"],
-        "Executive summary, policy evaluation, proposed/approved/rejected mitigations",
+        "For security reviews: policy pass/fail and every mitigation decision",
+    ),
+    "audit": (
+        ["summary", "policy", "findings-summary", "approved-mitigations", "changes",
+         "static-details", "dynamic-details", "pentest", "methodology"],
+        "For auditors: policy pass/fail, approved mitigations, scan details",
     ),
 }
 
@@ -82,6 +91,8 @@ PAGE_SIZE = 500
 NAME_LOOKUP_LIMIT = 10
 POLL_START = 5.0
 POLL_MAX = 30.0
+HEARTBEAT = 60.0
+LIST_LIMIT = 15
 
 EXIT_OK, EXIT_PARTIAL, EXIT_FATAL, EXIT_INTERRUPTED = 0, 1, 2, 130
 
@@ -89,6 +100,109 @@ CREDENTIALS_HELP = (
     "Veracode API credentials are missing or malformed. Set VERACODE_API_ID and VERACODE_API_KEY, "
     "or create ~/.veracode/credentials."
 )
+
+
+def enable_windows_ansi() -> bool:
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
+class Ui:
+    def __init__(self) -> None:
+        self.color = False
+        self.live = False
+        self.unicode = False
+
+    def setup(self) -> None:
+        out = sys.stdout
+        tty = bool(getattr(out, "isatty", lambda: False)())
+        encoding = (getattr(out, "encoding", "") or "").lower().replace("-", "")
+        self.unicode = encoding.startswith("utf")
+        wanted = tty or bool(os.environ.get("FORCE_COLOR")) or os.environ.get("GITHUB_ACTIONS") == "true"
+        if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+            wanted = False
+        if wanted and tty and os.name == "nt":
+            wanted = enable_windows_ansi()
+        self.color = wanted
+        self.live = tty and wanted
+
+    def paint(self, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if self.color and text else text
+
+    def bold(self, text: str) -> str:
+        return self.paint("1", text)
+
+    def dim(self, text: str) -> str:
+        return self.paint("2", text)
+
+    def green(self, text: str) -> str:
+        return self.paint("32", text)
+
+    def red(self, text: str) -> str:
+        return self.paint("31", text)
+
+    def yellow(self, text: str) -> str:
+        return self.paint("33", text)
+
+    def cyan(self, text: str) -> str:
+        return self.paint("36", text)
+
+    @property
+    def sep(self) -> str:
+        return " \u00b7 " if self.unicode else " | "
+
+    def rule(self, title: str) -> str:
+        line = "\u2500" if self.unicode else "-"
+        head = f"{line * 2} {title} "
+        return self.bold(head) + self.dim(line * max(4, 64 - len(head)))
+
+
+ui = Ui()
+
+STATUS_LABEL = {"GENERATED": "OK", "DRY_RUN": "READY", "SKIPPED": "SKIPPED", "FAILED": "FAILED"}
+
+
+def status_tag(status: str) -> str:
+    label = f"{STATUS_LABEL.get(status, status):<7}"
+    if status == "FAILED":
+        return ui.red(label)
+    if status == "SKIPPED":
+        return ui.yellow(label)
+    return ui.green(label)
+
+
+def pad(text: str, width: int) -> str:
+    text = text if len(text) <= width else text[: max(width - 3, 1)] + "..."
+    return f"{text:<{width}}"
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def clock(seconds: float) -> str:
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def human_size(size: int) -> str:
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    return f"{max(size // 1024, 1)} KB"
+
+
+def wrap(text: str, indent: int, width: int = 92) -> str:
+    return textwrap.fill(text, width=width, subsequent_indent=" " * indent, break_on_hyphens=False)
 
 
 class FatalError(Exception):
@@ -546,12 +660,12 @@ def resolve_targets(inv: Inventory, sel: Selection, opts: ReportOptions, log: Ca
         add(app, name, True, "" if app else "application not found or no access")
     for coll in sel.collections:
         apps = inv.collection_apps(coll)
-        log(f"Collection '{coll}': {len(apps)} application(s)")
+        log(f"Collection '{coll}': {plural(len(apps), 'application')}")
         for app in apps:
             add(app, app_name(app), False)
     for pattern in sel.patterns:
         hits = [a for a in inv.all() if fnmatch.fnmatchcase(app_name(a).lower(), pattern.lower())]
-        log(f"Pattern '{pattern}': {len(hits)} application(s)")
+        log(f"Pattern '{pattern}': {plural(len(hits), 'application')}")
         for app in hits:
             add(app, app_name(app), False)
     if not sel.names and not sel.collections and not sel.patterns:
@@ -624,15 +738,56 @@ class Runner:
         self.parallel = parallel
         self.quiet = quiet
         self.stop = threading.Event()
-        self.print_lock = threading.Lock()
+        self.print_lock = threading.RLock()
         self.used_names: Dict[str, str] = {}
         self.name_lock = threading.Lock()
         self.fatal: Optional[str] = None
         self.interrupted = False
+        self.live = False
+        self.status_on = False
+        self.total = 0
+        self.width = 20
+        self.done = 0
+        self.failed = 0
+        self.active = 0
+        self.started_at = time.monotonic()
+        self.last_beat = self.started_at
 
     def log(self, msg: str) -> None:
         with self.print_lock:
+            self.clear_status()
             print(msg, flush=True)
+            self.draw_status()
+
+    def status_text(self) -> str:
+        queued = self.total - self.done - self.failed - self.active
+        text = f"{clock(time.monotonic() - self.started_at)}  {self.done} of {self.total} saved"
+        if self.failed:
+            text += f", {self.failed} failed"
+        text += f", {self.active} being built by Veracode"
+        return text + (f", {queued} queued" if queued > 0 else "")
+
+    def clear_status(self) -> None:
+        if self.status_on:
+            sys.stdout.write("\r\033[K")
+            self.status_on = False
+
+    def draw_status(self) -> None:
+        if self.live and self.done + self.failed < self.total:
+            sys.stdout.write("  " + ui.dim(self.status_text()))
+            sys.stdout.flush()
+            self.status_on = True
+
+    def tick(self) -> None:
+        if self.quiet:
+            return
+        if self.live:
+            with self.print_lock:
+                self.clear_status()
+                self.draw_status()
+        elif time.monotonic() - self.last_beat >= HEARTBEAT:
+            self.last_beat = time.monotonic()
+            self.log("  " + ui.dim("still working: " + self.status_text()))
 
     def file_for(self, target: Target) -> Path:
         base = safe_filename(target.name)
@@ -700,10 +855,13 @@ class Runner:
         return size
 
     def generate(self, target: Target, index: int, total: int) -> Result:
-        tag = f"[{index}/{total}] {target.name}"
+        counter = f"[{index:>{len(str(total))}}/{total}]"
+        tag = f"  {ui.dim(counter)} {pad(target.name, self.width)}  "
         types = target.scan_types
         result = Result(target.name, "FAILED", scan_types=",".join(t.lower() for t in types or []), explicit=target.explicit)
         started = time.monotonic()
+        with self.print_lock:
+            self.active += 1
         try:
             if self.stop.is_set():
                 raise ApiError(None, "not started (run stopped)")
@@ -718,7 +876,8 @@ class Runner:
                 raise ApiError(resp.status_code, "no request_id in the submit response")
             result.request_id = str(rid)
             if not self.quiet:
-                self.log(f"{tag}: submitted ({result.scan_types or 'default scan types'})")
+                shown = ", ".join(t.lower() for t in types or []) or "default scan types"
+                self.log(tag + ui.dim(f"{'started':<7}  {shown}"))
             deadline = started + self.opts.timeout_minutes * 60
             url = self.poll(result.request_id, deadline, started)
             dest = self.file_for(target)
@@ -730,8 +889,7 @@ class Runner:
                 url = self.poll(result.request_id, time.monotonic() + 120, time.monotonic())
                 size = self.download(url, dest)
             result.status, result.file = "GENERATED", str(dest)
-            result.detail = f"{size // 1024} KB"
-            self.log(f"{tag}: saved {dest.name} ({result.detail})")
+            result.detail = human_size(size)
         except FatalError as exc:
             self.fatal = str(exc)
             self.stop.set()
@@ -743,11 +901,19 @@ class Runner:
             elif exc.status == 404 and not result.request_id:
                 msg += " - app not found or no access"
             result.detail = msg
-            self.log(f"{tag}: FAILED - {msg}")
         except OSError as exc:
             result.detail = f"cannot write report: {exc.strerror or exc}"
-            self.log(f"{tag}: FAILED - {result.detail}")
         result.seconds = round(time.monotonic() - started, 1)
+        with self.print_lock:
+            self.active -= 1
+            if result.status == "GENERATED":
+                self.done += 1
+                self.log(tag + f"{status_tag('GENERATED')}  {Path(result.file).name} "
+                         + ui.dim(f"({result.detail}, {clock(result.seconds)})"))
+            else:
+                self.failed += 1
+                if not self.fatal or result.detail != self.fatal:
+                    self.log(tag + f"{status_tag('FAILED')}  {result.detail}")
         return result
 
     def run(self, targets: List[Target]) -> List[Result]:
@@ -757,8 +923,14 @@ class Runner:
         ]
         if not work:
             return results
+        self.total = len(work)
+        self.width = min(max(len(t.name) for t in work), 40)
+        self.live = ui.live and not self.quiet
+        self.started_at = self.last_beat = time.monotonic()
         if not self.quiet:
-            self.log(f"Generating {len(work)} report(s), {self.parallel} at a time...")
+            print(ui.bold(f"Generating {plural(len(work), 'report')}") + ui.dim(
+                f" ({self.parallel} at a time). Veracode builds each PDF, which can take a few minutes for large apps."
+            ), flush=True)
         pool = ThreadPoolExecutor(max_workers=self.parallel)
         futures = {pool.submit(self.generate, t, i, len(work)): t for i, t in enumerate(work, 1)}
         pending = set(futures)
@@ -766,10 +938,11 @@ class Runner:
             while pending:
                 done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
                 results.extend(f.result() for f in done)
+                self.tick()
         except KeyboardInterrupt:
             self.interrupted = True
             self.stop.set()
-            self.log("Interrupted. Writing the summary...")
+            self.log(ui.yellow("Interrupted. Writing the summary..."))
             for fut in pending:
                 fut.cancel()
             for fut in pending:
@@ -782,6 +955,9 @@ class Runner:
                     except Exception:
                         results.append(Result(t.name, "FAILED", detail="interrupted", explicit=t.explicit))
         pool.shutdown(wait=not self.interrupted)
+        with self.print_lock:
+            self.live = False
+            self.clear_status()
         return results
 
 
@@ -822,19 +998,26 @@ def write_github_summary(results: List[Result]) -> None:
         pass
 
 
-def print_summary(results: List[Result]) -> None:
+def summary_counts(results: List[Result]) -> str:
     counts: Dict[str, int] = {}
     for r in results:
         counts[r.status] = counts.get(r.status, 0) + 1
-    labels = {"GENERATED": "generated", "DRY_RUN": "ready (dry run)", "SKIPPED": "skipped", "FAILED": "failed"}
+    labels = [("GENERATED", "generated", ui.green), ("DRY_RUN", "ready", ui.green),
+              ("SKIPPED", "skipped", ui.yellow), ("FAILED", "failed", ui.red)]
+    return ", ".join(paint(f"{counts[k]} {v}") for k, v, paint in labels if counts.get(k))
+
+
+def print_summary(results: List[Result], title: str = "Summary") -> None:
     print("")
-    print("Summary: " + ", ".join(f"{counts[k]} {v}" for k, v in labels.items() if counts.get(k)))
-    problems = [r for r in results if r.status in ("FAILED", "SKIPPED")]
-    if problems:
-        width = min(max(len(r.name) for r in problems), 50)
-        for r in sorted(problems, key=lambda r: (r.status, r.name.lower())):
-            mark = " (named explicitly)" if r.explicit else ""
-            print(f"  {r.status:<8} {r.name[:50]:<{width}}  {r.detail}{mark}")
+    print(ui.bold(f"{title}: ") + (summary_counts(results) or "nothing to do"))
+    show = sorted((r for r in results if r.status in ("FAILED", "SKIPPED")),
+                  key=lambda r: (r.status != "FAILED", r.name.lower()))
+    if not show:
+        return
+    width = min(max(len(r.name) for r in show), 40)
+    for r in show:
+        mark = ui.dim(" (asked for by name)") if r.explicit else ""
+        print(f"  {status_tag(r.status)}  {pad(r.name, width)}  {r.detail}{mark}")
 
 
 def exit_code(results: List[Result]) -> int:
@@ -901,6 +1084,13 @@ def base_url(region: str) -> str:
     return REGIONS[key]
 
 
+def region_label(base: str) -> str:
+    for key, url in REGIONS.items():
+        if base.rstrip("/") == url:
+            return f"{key.upper()} ({urlparse(url).netloc})"
+    return urlparse(base).netloc or base
+
+
 def default_timezone() -> str:
     tz = os.environ.get("TZ", "").strip()
     return tz if re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+)+|UTC", tz) else ""
@@ -915,17 +1105,20 @@ def quote(arg: str) -> str:
 
 
 def list_sections() -> None:
-    print("Sections (use with --include / --exclude):")
-    width = max(len(s) for s in SECTIONS)
-    for key, (_, label) in SECTIONS.items():
-        needs = f"  [only with {SECTION_SCAN_TYPE[key].lower()} scans]" if key in SECTION_SCAN_TYPE else ""
-        print(f"  {key:<{width}}  {label}{needs}")
+    print(ui.bold("Presets") + ui.dim("  use with --preset"))
+    for name, (_, label) in PRESETS.items():
+        print(f"  {ui.cyan(f'{name:<12}')} {label}")
     print("")
-    print("Presets (use with --preset):")
-    for name, (secs, label) in PRESETS.items():
-        print(f"  {name:<12} {label}")
-        if name != "full":
-            print(f"  {'':<12} = {', '.join(secs)}")
+    width = max(len(s) for s in SECTIONS)
+    mark = "\u2713" if ui.unicode else "x"
+    print(ui.bold("Sections") + ui.dim("  use with --include / --exclude"))
+    print(ui.dim(f"  {'':<{width}}" + "".join(f"  {n}" for n in PRESETS)))
+    for key, (_, label) in SECTIONS.items():
+        cells = "".join(f"  {(mark if key in secs else '.'):^{len(n)}}" for n, (secs, _) in PRESETS.items())
+        cells = cells.replace(mark, ui.green(mark)).replace(".", ui.dim("."))
+        kind = SECTION_SCAN_TYPE.get(key, "")
+        needs = f" (only with {kind if kind == 'SCA' else kind.lower()} results)" if kind else ""
+        print(f"  {key:<{width}}{cells}  " + ui.dim(label + needs))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1010,25 +1203,32 @@ def selection_from_args(args: argparse.Namespace) -> Selection:
 def print_plan(targets: List[Target], opts: ReportOptions) -> List[Result]:
     results = []
     ready = [t for t in targets if not t.skip]
+    findings = "every finding" if opts.all_findings else "findings that affect policy"
     print("")
-    print(f"Dry run: {len(ready)} report(s) would be generated, {len(targets) - len(ready)} skipped.")
-    print(f"Severity: {opts.severity}   Findings: {'all' if opts.all_findings else 'impacting policy'}   "
-          f"Time zone: {opts.timezone or 'UTC'}")
+    print(ui.bold("Dry run") + ui.dim(" - nothing is requested or saved."))
+    print(f"  {'Sections':<10}  " + wrap(", ".join(opts.sections), 14))
+    print(f"  {'Filters':<10}  severity {opts.severity}{ui.sep}{findings}{ui.sep}time zone {opts.timezone or 'UTC'}")
+    if ready:
+        print("")
+        width = min(max(len(t.name) for t in ready), 40)
+        shown = {id(t): ", ".join(x.lower() for x in t.scan_types) if t.scan_types else "default (static)" for t in ready}
+        type_width = max(len(v) for v in shown.values())
+        for t in ready:
+            dropped = [s for s in opts.sections if s not in effective_sections(opts, t.scan_types)]
+            note = f"  without {', '.join(dropped)}" if dropped else ""
+            print(f"  {status_tag('DRY_RUN')}  {pad(t.name, width)}  {shown[id(t)]:<{type_width}}"
+                  + ui.dim(f"  ({t.scan_types_note}){note}"))
     for t in targets:
         if t.skip:
             results.append(Result(t.name, "SKIPPED", detail=t.skip, explicit=t.explicit))
-            continue
-        types = ",".join(x.lower() for x in t.scan_types) if t.scan_types else "default (static)"
-        secs = effective_sections(opts, t.scan_types)
-        print(f"  {t.name}  (id {t.app['id']})")
-        print(f"      scan types: {types}  [{t.scan_types_note}]")
-        print(f"      sections:   {', '.join(secs)}")
-        results.append(Result(t.name, "DRY_RUN", scan_types=types, explicit=t.explicit))
+        else:
+            types = ",".join(x.lower() for x in t.scan_types) if t.scan_types else "static"
+            results.append(Result(t.name, "DRY_RUN", scan_types=types, explicit=t.explicit))
     return results
 
 
 def execute(client: Client, sel: Selection, opts: ReportOptions, out: Optional[str], parallel: int, dry_run: bool, quiet: bool, targets: Optional[List[Target]] = None) -> int:
-    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+    log = (lambda m: None) if quiet else (lambda m: print(ui.dim(m), flush=True))
     if targets is None:
         targets = resolve_targets(Inventory(client), sel, opts, log)
     if not targets:
@@ -1036,7 +1236,7 @@ def execute(client: Client, sel: Selection, opts: ReportOptions, out: Optional[s
         return EXIT_FATAL
     if dry_run:
         results = print_plan(targets, opts)
-        print_summary(results)
+        print_summary(results, "Dry run result")
         return exit_code(results)
     out_dir = Path(out) if out else Path("pdf_reports") / datetime.now().strftime("%Y-%m-%d_%H%M%S")
     try:
@@ -1046,12 +1246,15 @@ def execute(client: Client, sel: Selection, opts: ReportOptions, out: Optional[s
         probe.unlink()
     except OSError as exc:
         raise FatalError(f"Cannot write to output folder {out_dir}: {exc.strerror or exc}") from exc
+    started = time.monotonic()
     runner = Runner(client, opts, out_dir, parallel, quiet)
     results = runner.run(targets)
     summary = write_summary(results, out_dir)
     write_github_summary(results)
-    print_summary(results)
-    print(f"\nReports: {out_dir}\nSummary: {summary}")
+    print_summary(results, f"Finished in {clock(time.monotonic() - started)}")
+    print("")
+    print(f"  {ui.bold('Reports')}  {out_dir.resolve()}")
+    print(f"  {ui.bold('Summary')}  {summary.resolve()}")
     if runner.fatal:
         print(f"\nStopped: {runner.fatal}", file=sys.stderr)
         return EXIT_FATAL
@@ -1062,14 +1265,17 @@ def execute(client: Client, sel: Selection, opts: ReportOptions, out: Optional[s
 
 class Interactive:
     PAGE = 20
+    STEPS = 4
 
     def __init__(self, client: Client, args: argparse.Namespace) -> None:
         self.client = client
         self.args = args
         self.inv = Inventory(client)
+        self.preset = "full"
+        self.sections_changed = False
 
     def ask(self, prompt: str, default: str = "") -> str:
-        suffix = f" [{default}]" if default else ""
+        suffix = ui.dim(f" [{default}]") if default else ""
         sep = " " if prompt.endswith(">") else ": "
         try:
             value = input(f"{prompt}{suffix}{sep}").strip()
@@ -1078,19 +1284,29 @@ class Interactive:
         return value or default
 
     def yes(self, prompt: str, default: bool = True) -> bool:
-        answer = self.ask(prompt + (" (Y/n)" if default else " (y/N)")).lower()
+        answer = self.ask(prompt + ui.dim(" (Y/n)" if default else " (y/N)")).lower()
         return default if not answer else answer.startswith("y")
 
-    def menu(self, title: str, options: List[Tuple[str, str]], default: str = "") -> str:
-        print(f"\n{title}")
+    def warn(self, text: str) -> None:
+        print("  " + ui.yellow(text))
+
+    def field(self, label: str, value: str) -> None:
+        print("  " + ui.dim(label.ljust(11)) + " " + value)
+
+    def step(self, number: int, title: str) -> None:
+        print("")
+        print(ui.rule(f"Step {number} of {self.STEPS}: {title}"))
+
+    def menu(self, options: List[Tuple[str, str]], default: str = "", aliases: Optional[Dict[str, str]] = None) -> str:
         for key, label in options:
-            print(f"  {key}. {label}")
+            print(f"  {ui.cyan(ui.bold(key))}  {label}")
         keys = [k for k, _ in options]
         while True:
-            choice = self.ask("Choose", default)
+            choice = self.ask("Choose", default).lower()
+            choice = (aliases or {}).get(choice, choice)
             if choice in keys:
                 return choice
-            print("  Type one of: " + ", ".join(keys))
+            self.warn("Type one of: " + ", ".join(keys))
 
     def pick(self, title: str, items: List[Tuple[str, str]], multi: bool) -> List[str]:
         selected: List[str] = []
@@ -1100,21 +1316,49 @@ class Interactive:
             view = [it for it in items if flt.lower() in it[0].lower()]
             pages = max((len(view) - 1) // self.PAGE + 1, 1)
             page = min(page, pages - 1)
-            chunk = view[page * self.PAGE:(page + 1) * self.PAGE]
-            print(f"\n{title}" + (f"  (filter: '{flt}')" if flt else "") + f"  page {page + 1}/{pages}, {len(view)} shown")
-            for i, (name, info) in enumerate(chunk, 1 + page * self.PAGE):
-                mark = "[x] " if name in selected else "[ ] " if multi else ""
-                print(f"  {mark}{i:>3}. {name}" + (f"  - {info}" if info else ""))
+            start = page * self.PAGE
+            chunk = view[start:start + self.PAGE]
+            head = ui.bold(title) + ui.dim(f"  {len(items)}" if not flt else f"  {len(view)} of {len(items)} match '{flt}'")
+            if pages > 1:
+                head += ui.dim(f"  (page {page + 1} of {pages})")
+            print("")
+            print(head)
+            if not chunk:
+                self.warn("Nothing matches. Type other text to search, or c to clear the search.")
+            width = min(max((len(n) for n, _ in chunk), default=0), 48)
+            digits = len(str(len(view)))
+            for i, (name, info) in enumerate(chunk, start + 1):
+                blocked = "no published scan" in info
+                num = f"{i:>{digits}}"
+                box = ("[x] " if name in selected else "[ ] ") if multi else ""
+                if blocked:
+                    print(ui.dim(f"  {box}{num}  {pad(name, width)}  {info}".rstrip()))
+                    continue
+                if box == "[x] ":
+                    box = ui.green("[x]") + " "
+                print(f"  {box}{ui.cyan(num)}  {pad(name, width)}  {ui.dim(info)}".rstrip())
+            keys = []
             if multi:
-                print(f"  {len(selected)} selected. Numbers (1,3,5-8) toggle | text filters | a = all shown | n/p page | c clear filter | d done | q cancel")
+                keys.append("a all shown")
+            if pages > 1:
+                keys.append("n/p next/previous page")
+            if flt:
+                keys.append("c clear search")
+            keys.append("q back")
+            if multi:
+                if selected:
+                    names = ", ".join(selected)
+                    print("  " + ui.green(f"Selected {len(selected)}: ") + (names if len(names) <= 70 else names[:67] + "..."))
+                print(ui.dim("  Numbers select or unselect (1,3 or 5-8). Text searches. Enter when done."))
             else:
-                print("  Number picks | text filters | n/p page | c clear filter | q cancel")
+                print(ui.dim("  Type a number to choose, or text to search."))
+            print(ui.dim("  " + ui.sep.strip().join(f" {k} " for k in keys).strip()))
             raw = self.ask(">")
             cmd = raw.lower()
             if cmd in ("q", "0"):
                 return []
             if cmd == "n":
-                page += 1 if page + 1 < pages else 0
+                page = page + 1 if page + 1 < pages else 0
                 continue
             if cmd == "p":
                 page = max(page - 1, 0)
@@ -1122,10 +1366,10 @@ class Interactive:
             if cmd == "c":
                 flt, page = "", 0
                 continue
-            if multi and cmd == "d":
+            if multi and cmd in ("", "d"):
                 if selected:
                     return selected
-                print("  Nothing selected yet.")
+                self.warn("Nothing selected yet. Type the numbers you want, or q to go back.")
                 continue
             if multi and cmd == "a":
                 for name, info in view:
@@ -1146,7 +1390,7 @@ class Interactive:
                 if name in selected:
                     selected.remove(name)
                 elif "no published scan" in info:
-                    print(f"  {name} has no published scan, skipped.")
+                    self.warn(f"{name} has no published policy scan, so it can't have a report.")
                 else:
                     selected.append(name)
 
@@ -1168,7 +1412,7 @@ class Interactive:
                     seen.add(n)
                     nums.append(n)
         if not nums:
-            print(f"  Numbers must be between 1 and {limit}.")
+            print("  " + ui.yellow(f"Numbers must be between 1 and {limit}."))
             return []
         return nums
 
@@ -1184,93 +1428,117 @@ class Interactive:
         for app in self.inv.all():
             for v in values(app):
                 counts[v] = counts.get(v, 0) + 1
-        return [(k, f"{counts[k]} app(s)") for k in sorted(counts, key=str.lower)]
+        return [(k, plural(counts[k], "app")) for k in sorted(counts, key=str.lower)]
 
-    def choose_apps(self) -> Optional[Tuple[Selection, List[str]]]:
+    def choose_apps(self, first: bool) -> Optional[Tuple[Selection, List[str]]]:
+        if first:
+            self.step(1, "Choose applications")
+        else:
+            print("")
+            print(ui.bold("Add more applications"))
         choice = self.menu(
-            "STEP 1 - Choose applications",
             [
-                ("1", "Search and pick applications"),
+                ("1", "Pick applications from a list"),
                 ("2", "Every application in a collection"),
                 ("3", "Every application of a team"),
                 ("4", "Every application in a business unit"),
                 ("5", "Every application with a tag"),
-                ("6", "Applications whose name matches a pattern"),
-                ("0", "Exit"),
+                ("6", "Applications whose name matches a pattern, like payments-*"),
+                ("q", "Quit"),
             ],
+            "1",
+            {"0": "q"},
         )
-        if choice == "0":
+        if choice == "q":
             raise KeyboardInterrupt
-        print("Loading applications...")
+        print(ui.dim("Loading applications..."))
         apps = self.inv.all()
         if not apps:
             raise FatalError("This account can't see any application profiles.")
         if choice == "1":
             names = self.pick("Applications", [(app_name(a), self.app_info(a)) for a in sorted(apps, key=lambda a: app_name(a).lower())], True)
+            if names:
+                print("  " + ui.green(f"Added {plural(len(names), 'application')}."))
             return (Selection(names=names), [f"--app {quote(n)}" for n in names]) if names else None
         if choice == "2":
-            print("Loading collections...")
+            print(ui.dim("Loading collections..."))
             colls = sorted({str(c.get("name", "")).strip() for c in self.inv.collections() if c.get("name")}, key=str.lower)
             if not colls:
-                print("  No collections visible to this account.")
+                self.warn("No collections visible to this account.")
                 return None
             got = self.pick("Collections", [(c, "") for c in colls], False)
+            if got:
+                print("  " + ui.green(f"Added collection '{got[0]}'."))
             return (Selection(collections=got), [f"--collection {quote(got[0])}"]) if got else None
         if choice in ("3", "4", "5"):
-            getter, flag, field_name = {
-                "3": (app_teams, "--team", "teams"),
-                "4": (lambda a: [app_business_unit(a)] if app_business_unit(a) else [], "--business-unit", "business_units"),
-                "5": (app_tags, "--tag", "tags"),
+            getter, flag, field_name, title, noun = {
+                "3": (app_teams, "--team", "teams", "Teams", "team"),
+                "4": (lambda a: [app_business_unit(a)] if app_business_unit(a) else [], "--business-unit", "business_units", "Business units", "business unit"),
+                "5": (app_tags, "--tag", "tags", "Tags", "tag"),
             }[choice]
             items = self.grouped(getter)
             if not items:
-                print("  None found on the application profiles.")
+                self.warn(f"No application profile has a {noun}.")
                 return None
-            got = self.pick({"3": "Teams", "4": "Business units", "5": "Tags"}[choice], items, False)
+            got = self.pick(title, items, False)
+            if got:
+                print("  " + ui.green(f"Added {noun} '{got[0]}'."))
             return (Selection(**{field_name: got}), [f"{flag} {quote(got[0])}"]) if got else None
-        pattern = self.ask("Name pattern (* matches anything, e.g. payments-*)")
+        pattern = self.ask("Name pattern (* matches anything, for example payments-*)")
         if not pattern:
             return None
         hits = [app_name(a) for a in apps if fnmatch.fnmatchcase(app_name(a).lower(), pattern.lower())]
-        print(f"  {len(hits)} match: " + ", ".join(hits[:10]) + (" ..." if len(hits) > 10 else ""))
-        return (Selection(patterns=[pattern]), [f"--match {quote(pattern)}"]) if hits else None
+        if not hits:
+            self.warn(f"No application name matches '{pattern}'.")
+            return None
+        print("  " + ui.green(f"{plural(len(hits), 'application')} match: ") + ", ".join(hits[:8]) + (" ..." if len(hits) > 8 else ""))
+        return Selection(patterns=[pattern]), [f"--match {quote(pattern)}"]
+
+    def show_sections(self, chosen: List[str]) -> None:
+        print("  " + ui.dim("Includes: ") + wrap(", ".join(k for k in SECTIONS if k in chosen), 12, 88))
 
     def choose_sections(self, cmd: List[str]) -> List[str]:
+        self.step(2, "Report content")
         names = list(PRESETS)
+        width = max(len(n) for n in names)
         choice = self.menu(
-            "STEP 2 - Report content",
-            [(str(i), f"{n:<12} {PRESETS[n][1]}") for i, n in enumerate(names, 1)],
+            [(str(i), ui.bold(f"{n.capitalize():<{width}}") + "  " + PRESETS[n][1]) for i, n in enumerate(names, 1)],
             "1",
         )
         preset = names[int(choice) - 1]
+        self.preset = preset
         chosen = list(PRESETS[preset][0])
+        self.show_sections(chosen)
         keys = list(SECTIONS)
-        while True:
-            print("\nSections (numbers switch them on/off, Enter when done):")
-            for i, key in enumerate(keys, 1):
-                mark = "x" if key in chosen else " "
-                print(f"  [{mark}] {i:>2}. {key:<21} {SECTIONS[key][1]}")
-            raw = self.ask(">")
-            if not raw:
-                if chosen:
-                    break
-                print("  Switch on at least one section.")
-                continue
-            nums = self.parse_numbers(raw, len(keys))
-            if not nums:
-                print("  Type section numbers, e.g. 3,5")
-                continue
-            for n in nums:
-                key = keys[n - 1]
-                if key in chosen:
-                    chosen.remove(key)
-                else:
-                    chosen.append(key)
+        if self.yes("Add or remove sections?", False):
+            while True:
+                print("")
+                for i, key in enumerate(keys, 1):
+                    box = ui.green("[x]") if key in chosen else "[ ]"
+                    print(f"  {box} {ui.cyan(f'{i:>2}')}  {key:<21} " + ui.dim(SECTIONS[key][1]))
+                print(ui.dim("  Numbers switch sections on or off (for example 4,5). Enter when done."))
+                raw = self.ask(">")
+                if not raw:
+                    if chosen:
+                        break
+                    self.warn("Switch on at least one section.")
+                    continue
+                nums = self.parse_numbers(raw, len(keys))
+                if not nums:
+                    self.warn("Type section numbers, for example 3,5")
+                    continue
+                for n in nums:
+                    key = keys[n - 1]
+                    if key in chosen:
+                        chosen.remove(key)
+                    else:
+                        chosen.append(key)
         base = set(PRESETS[preset][0])
         if preset != "full":
             cmd.append(f"--preset {preset}")
         added = [k for k in keys if k in chosen and k not in base]
         removed = [k for k in keys if k in base and k not in chosen]
+        self.sections_changed = bool(added or removed)
         if added:
             cmd.append("--include " + ",".join(added))
         if removed:
@@ -1282,10 +1550,52 @@ class Interactive:
             try:
                 return parse_scan_types(self.ask("Scan types: auto, or a list like static,sca", "auto"))
             except FatalError as exc:
-                print(f"  {exc}")
+                self.warn(str(exc))
+
+    def filters_text(self, severity: str, all_findings: bool, scan_types: Optional[List[str]]) -> List[Tuple[str, str]]:
+        if severity == "all":
+            sev_text = "every severity"
+        elif severity == "very-high":
+            sev_text = "very-high only"
+        else:
+            sev_text = f"{severity} and above"
+        return [
+            ("Severity", sev_text),
+            ("Findings", "every finding" if all_findings else "only findings that affect policy (Veracode default)"),
+            ("Scan types", ", ".join(t.lower() for t in scan_types) if scan_types else "auto, from each app's published scans"),
+        ]
+
+    def choose_filters(self, content: List[str]) -> Tuple[str, bool, Optional[List[str]]]:
+        self.step(3, "Filters")
+        for label, value in self.filters_text("all", False, None):
+            self.field(label, value)
+        if not self.yes("Change these?", False):
+            return "all", False, None
+        print("")
+        print(ui.bold("Lowest severity to include"))
+        hints = {"all": "every severity, including informational", "very-high": "very high only"}
+        sev = self.menu(
+            [(str(i), f"{s:<10} " + ui.dim(hints.get(s, f"{s} and above"))) for i, s in enumerate(SEVERITIES, 1)], "1"
+        )
+        severity = SEVERITIES[int(sev) - 1]
+        if severity != "all":
+            content.append(f"--severity {severity}")
+        print("")
+        print(ui.bold("Which findings"))
+        all_findings = self.menu(
+            [("1", "Only findings that affect policy " + ui.dim("(Veracode default)")),
+             ("2", "Every finding " + ui.dim("(also those that don't affect policy)"))], "1"
+        ) == "2"
+        if all_findings:
+            content.append("--all-findings")
+        print("")
+        scan_types = self.ask_scan_types()
+        if scan_types:
+            content.append("--scan-types " + ",".join(t.lower() for t in scan_types))
+        return severity, all_findings, scan_types
 
     def combine(self, parts: List[Tuple[Selection, List[str]]], opts: ReportOptions) -> Tuple[List[Target], Optional[List[str]]]:
-        log = lambda m: print(m, flush=True)
+        log = lambda m: print(ui.dim(m), flush=True)
         if len(parts) == 1 and not parts[0][0].names:
             return resolve_targets(self.inv, parts[0][0], opts, log), parts[0][1]
         if all(p[0].names for p in parts):
@@ -1303,11 +1613,35 @@ class Interactive:
                     merged[key] = t
         return sorted(merged.values(), key=lambda t: t.name.lower()), None
 
+    def review(self, targets: List[Target], opts: ReportOptions) -> List[Target]:
+        self.step(4, "Review and generate")
+        ready = [t for t in targets if not t.skip]
+        skipped = [t for t in targets if t.skip]
+        line = ui.bold(plural(len(ready), "report")) + " to generate"
+        if skipped:
+            line += ui.yellow(f", {len(skipped)} skipped")
+        self.field("Apps", line)
+        width = min(max((len(t.name) for t in targets), default=0), 40)
+        indent = " " * 14
+        for t in (ready + skipped)[:LIST_LIMIT]:
+            if t.skip:
+                print(f"{indent}{ui.yellow('-')} {pad(t.name, width)}  " + ui.dim(t.skip))
+            else:
+                print(f"{indent}{ui.green('+')} {t.name}")
+        if len(targets) > LIST_LIMIT:
+            print(indent + ui.dim(f"...and {len(targets) - LIST_LIMIT} more"))
+        content = self.preset.capitalize() + " preset" + (" (changed)" if self.sections_changed else "")
+        self.field("Content", content + ui.dim(f", {plural(len(opts.sections), 'section')}"))
+        for label, value in self.filters_text(opts.severity, opts.all_findings, opts.scan_types):
+            self.field(label, value)
+        return ready
+
     def run(self) -> int:
-        print(f"Veracode PDF Report Fetcher {VERSION}   API: {self.client.base}")
+        print(ui.bold(f"Veracode PDF Report Fetcher {VERSION}") + ui.dim("  (community tool)"))
+        print(ui.dim(f"Region {region_label(self.client.base)}{ui.sep}Ctrl+C quits at any time"))
         parts: List[Tuple[Selection, List[str]]] = []
         while True:
-            part = self.choose_apps()
+            part = self.choose_apps(not parts)
             if part is None:
                 continue
             parts.append(part)
@@ -1315,18 +1649,7 @@ class Interactive:
                 break
         content: List[str] = []
         sections = self.choose_sections(content)
-        sev = self.menu("STEP 3 - Lowest severity to include", [(str(i), s) for i, s in enumerate(SEVERITIES, 1)], "1")
-        severity = SEVERITIES[int(sev) - 1]
-        if severity != "all":
-            content.append(f"--severity {severity}")
-        all_findings = self.menu(
-            "Which findings?", [("1", "Only findings that affect policy (Veracode default)"), ("2", "Every finding")], "1"
-        ) == "2"
-        if all_findings:
-            content.append("--all-findings")
-        scan_types = self.ask_scan_types()
-        if scan_types:
-            content.append("--scan-types " + ",".join(t.lower() for t in scan_types))
+        severity, all_findings, scan_types = self.choose_filters(content)
         opts = ReportOptions(
             sections=sections,
             severity=severity,
@@ -1336,15 +1659,13 @@ class Interactive:
             timeout_minutes=self.args.timeout,
         )
         targets, select = self.combine(parts, opts)
-        ready = [t for t in targets if not t.skip]
-        print(f"\n{len(ready)} report(s) to generate" + (f", {len(targets) - len(ready)} skipped" if len(ready) != len(targets) else ""))
-        for t in targets:
-            print(f"  {'-' if t.skip else '+'} {t.name}" + (f"  (skipped: {t.skip})" if t.skip else ""))
+        ready = self.review(targets, opts)
         if not ready:
-            print("Nothing to generate.")
+            self.warn("Nothing to generate.")
             return EXIT_PARTIAL
         default_out = self.args.output or str(Path("pdf_reports") / datetime.now().strftime("%Y-%m-%d_%H%M%S"))
-        out = self.ask("Output folder", default_out)
+        print("")
+        out = self.ask("Save reports to", default_out)
         if select is None:
             names = [t.name for t in ready]
             if len(names) <= 5:
@@ -1354,23 +1675,29 @@ class Interactive:
                 apps_txt = Path(out) / "apps.txt"
                 apps_txt.write_text("\n".join(names) + "\n", encoding="utf-8")
                 select = [f"--apps-file {quote(str(apps_txt))}"]
-        print("\nSame run without menus (for scripts and CI):")
-        print("  " + " ".join(["python pdf_report.py"] + select + content + [f"--output {quote(out)}"]))
-        if not self.yes(f"\nGenerate {len(ready)} report(s) now?"):
+        print("")
+        print(ui.dim("Same run without menus, for scripts and CI:"))
+        print("  " + ui.cyan(" ".join(["python pdf_report.py"] + select + content + [f"--output {quote(out)}"])))
+        print("")
+        if not self.yes(f"Generate {plural(len(ready), 'report')} now?"):
+            print(ui.dim("Nothing generated."))
             return EXIT_OK
+        print("")
         return execute(self.client, Selection(), opts, out, self.args.parallel, False, self.args.quiet, targets)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(errors="replace")
+    ui.setup()
     if args.list_sections:
         list_sections()
         return EXIT_OK
     client: Optional[Client] = None
     try:
-        if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(errors="replace")
         map_credentials()
         sel = selection_from_args(args)
         opts = options_from_args(args)

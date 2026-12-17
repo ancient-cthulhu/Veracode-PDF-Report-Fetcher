@@ -93,6 +93,7 @@ Todos los interruptores se envían de forma explícita, así que el informe nunc
 |---|---|
 | Paquete mensual para dirección | `--collection "<nombre>" --preset executive --severity high` |
 | Dar a los desarrolladores su backlog | `--team <equipo> --preset developer --all-findings` |
-| Auditar las decisiones de mitigación | `--match "*" --preset mitigations --scanned-within 365d` |
+| Revisar las decisiones de mitigación | `--match "*" --preset mitigations --scanned-within 365d` |
+| Evidencias para una auditoría | `--collection "<nombre>" --preset audit` |
 | Informe solo si el escaneo de política acaba de terminar (en un pipeline, después del paso de escaneo) | `--app "<nombre>" --scanned-within 3h` |
 | Revisar una selección antes de una ejecución grande | añade `--dry-run` |

@@ -10,7 +10,7 @@ Downloads Veracode Custom PDF reports for one or many application profiles, from
 
 - **Built on the Veracode Custom PDF REST API**: the same report sections you can pick under **Download > Customizable Report** on the Results page, with SCA findings included alongside static, dynamic and manual results.
 - **Many reports in one run**: pick apps by name, apps file, collection, name pattern, team, business unit or tag. Up to 10 reports generate at the same time.
-- **Presets instead of 14 section switches**: `full`, `executive`, `developer`, `mitigations`, then `--include` / `--exclude` single sections.
+- **Presets instead of 14 section switches**: `full`, `executive`, `developer`, `mitigations`, `audit`, each built around who reads the report, then `--include` / `--exclude` single sections. Every preset starts with whether the app passes policy.
 - **Menus show you the command**: interactive mode ends by printing the same run as flags, ready to paste into a script or pipeline.
 - **CI-ready**: no prompts when flags are given, a `summary.csv` per run, a job summary on GitHub Actions, and exit codes that fail the job only when a report you asked for is missing.
 
@@ -75,15 +75,21 @@ python pdf_report.py --list-sections
 The end of an interactive session:
 
 ```text
-2 report(s) to generate
-  + payments-api
-  + payments-web
-Output folder [pdf_reports/2026-12-16_224455]: reports
+── Step 4 of 4: Review and generate ─────────────────────────────
+  Apps        2 reports to generate
+              + payments-api
+              + payments-web
+  Content     Developer preset, 6 sections
+  Severity    high and above
+  Findings    only findings that affect policy (Veracode default)
+  Scan types  auto, from each app's published scans
 
-Same run without menus (for scripts and CI):
-  python pdf_report.py --app payments-api --app payments-web --preset executive --include changes --output reports
+Save reports to [pdf_reports/2026-12-16_234713]: reports
 
-Generate 2 report(s) now? (Y/n):
+Same run without menus, for scripts and CI:
+  python pdf_report.py --app payments-api --app payments-web --preset developer --severity high --output reports
+
+Generate 2 reports now? (Y/n):
 ```
 
 ## Picking applications
@@ -98,29 +104,32 @@ Names match case-insensitively. `--match` uses `*` and `?` wildcards. Apps with 
 
 ## Report content
 
-| Preset | Sections |
-|---|---|
-| `full` (default) | Every section below |
-| `executive` | summary, policy, findings-summary |
-| `developer` | findings-summary, findings-details, flaw-categories, sca-details, changes |
-| `mitigations` | summary, policy, proposed-mitigations, approved-mitigations, rejected-mitigations |
+| Preset | For | What it answers |
+|---|---|---|
+| `full` (default) | Anyone | Everything (all 14 sections) |
+| `executive` | Leadership | Does the app pass policy, and what is open |
+| `developer` | Developers | Does it pass policy, then every finding in detail with flaw category descriptions and SCA details |
+| `mitigations` | Security reviewers | Policy result and every proposed, approved and rejected mitigation |
+| `audit` | Auditors, compliance | Policy result, findings list, approved mitigations, how each scan was run, Veracode methodology |
 
-| Section | In the PDF |
-|---|---|
-| `summary` | Executive summary |
-| `policy` | Policy evaluation |
-| `findings-summary` | Summary list of findings |
-| `findings-details` | Details for each finding |
-| `flaw-categories` | Veracode flaw category descriptions |
-| `sca-details` | SCA vulnerability details (only with SCA results) |
-| `changes` | Scan configuration changes since the last scan |
-| `static-details` | Static scan configuration (only with static results) |
-| `dynamic-details` | Dynamic scan configuration (only with dynamic results) |
-| `pentest` | Manual penetration test summary (only with manual results) |
-| `proposed-mitigations` | Findings with proposed mitigations |
-| `approved-mitigations` | Findings with approved mitigations |
-| `rejected-mitigations` | Findings with rejected mitigations |
-| `methodology` | Veracode methodology |
+| Section | In the PDF | full | executive | developer | mitigations | audit |
+|---|---|:-:|:-:|:-:|:-:|:-:|
+| `summary` | Executive summary | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `policy` | Policy evaluation (pass or fail) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `findings-summary` | Findings list | ✓ | ✓ | ✓ | | ✓ |
+| `findings-details` | Details for each finding | ✓ | | ✓ | | |
+| `flaw-categories` | Flaw category descriptions | ✓ | | ✓ | | |
+| `sca-details` | Open-source (SCA) vulnerability details (only with SCA results) | ✓ | | ✓ | | |
+| `changes` | Changes since the last scan | ✓ | | | | ✓ |
+| `static-details` | Static scan details (only with static results) | ✓ | | | | ✓ |
+| `dynamic-details` | Dynamic scan details (only with dynamic results) | ✓ | | | | ✓ |
+| `pentest` | Manual penetration test summary (only with manual results) | ✓ | | | | ✓ |
+| `proposed-mitigations` | Findings with proposed mitigations | ✓ | | | ✓ | |
+| `approved-mitigations` | Findings with approved mitigations | ✓ | | | ✓ | ✓ |
+| `rejected-mitigations` | Findings with rejected mitigations | ✓ | | | ✓ | |
+| `methodology` | Veracode methodology | ✓ | | | | ✓ |
+
+`--list-sections` prints the same table.
 
 **Scan types:** by default each report covers every scan type the app has published (static, dynamic, manual) plus SCA when the profile has SCA results. Sections for a scan type the report doesn't cover are switched off for that app.
 
@@ -144,7 +153,7 @@ Names match case-insensitively. `--match` uses `*` and `?` wildcards. Apps with 
 | `--all-findings` | List every finding instead of only findings that affect policy. |
 | `--sca-only` | SCA-only report (Veracode's standalone SCA mode). |
 | `--timezone ZONE` | Time zone for dates in the report, e.g. `Europe/Berlin`. Default: `TZ` env var, else UTC. |
-| `--list-sections` | Print sections and presets, then exit. |
+| `--list-sections` | Print the presets and which sections each one includes, then exit. |
 | `--output`, `-o DIR` | Folder for the PDFs and `summary.csv`. Default `pdf_reports/<date_time>/`. |
 | `--region`, `-r` | `auto` (default, from the credentials), `us` or `eu`. |
 | `--parallel N` | Reports generated at the same time, 1-10. Default 4. |
@@ -169,6 +178,7 @@ reports/
 - **`summary.csv`**: `app, status, file, scan_types, request_id, seconds, detail`, failures first. Status is `GENERATED`, `SKIPPED` or `FAILED`. Values starting with `=`, `+`, `-` or `@` get a leading `'` so spreadsheets don't run them as formulas.
 - **GitHub Actions**: the same table goes to the job summary.
 - A report is written only after it downloads completely and starts with `%PDF-`. Partial downloads are deleted.
+- **Progress**: one line per report as it starts and as it's saved. In a terminal a status line shows the elapsed time and how many reports are saved, being built or queued; in CI logs the same status prints once a minute. Colours turn off when output is redirected to a file; set `NO_COLOR=1` to turn them off everywhere.
 
 ## Exit codes
 
