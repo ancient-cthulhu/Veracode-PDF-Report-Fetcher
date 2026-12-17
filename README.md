@@ -1,5 +1,7 @@
 # Veracode PDF Report Fetcher
 
+**English** | [Español](README.es.md)
+
 > **Community tool.** Not an official Veracode product and not covered by Veracode Technical Support. Use it at your own discretion.
 
 Downloads Veracode Custom PDF reports for one or many application profiles, from interactive menus or one command in CI. How it works: [docs/how-it-works.md](docs/how-it-works.md). GitHub Actions setup: [docs/github-actions.md](docs/github-actions.md).
@@ -8,7 +10,7 @@ Downloads Veracode Custom PDF reports for one or many application profiles, from
 
 - **Built on the Veracode Custom PDF REST API**: the same report sections you can pick under **Download > Customizable Report** on the Results page, with SCA findings included alongside static, dynamic and manual results.
 - **Many reports in one run**: pick apps by name, apps file, collection, name pattern, team, business unit or tag. Up to 10 reports generate at the same time.
-- **Presets instead of 15 switches**: `full`, `executive`, `developer`, `mitigations`, then `--include` / `--exclude` single sections.
+- **Presets instead of 14 section switches**: `full`, `executive`, `developer`, `mitigations`, then `--include` / `--exclude` single sections.
 - **Menus show you the command**: interactive mode ends by printing the same run as flags, ready to paste into a script or pipeline.
 - **CI-ready**: no prompts when flags are given, a `summary.csv` per run, a job summary on GitHub Actions, and exit codes that fail the job only when a report you asked for is missing.
 
@@ -109,7 +111,7 @@ Generate 2 report(s) now? (Y/n):
 | Filters | `--team`, `--business-unit`, `--tag` | Narrow the sources. A filter matches any of its values. Different filters must all match. Used alone, they pick from every app you can see. |
 | Freshness | `--scanned-within` | Skips apps whose latest published policy scan is older than the window. |
 
-Names match case-insensitively. `--match` uses `*` and `?` wildcards. Apps with no published policy scan are skipped.
+Names match case-insensitively. `--match` uses `*` and `?` wildcards. Apps with no published policy scan are skipped (except with `--sca-only`). In the interactive menus every choice adds apps: picking two apps and then a team gives those two apps plus the team's apps.
 
 ## Report content
 
@@ -180,8 +182,8 @@ reports/
 └── summary.csv
 ```
 
-- **PDFs** are named after the application (characters other than letters, digits, `.`, `_`, `-` become `_`). Two apps that clean up to the same name get `_<app id>` added. Existing files with the same name are replaced.
-- **`summary.csv`**: `app, status, file, scan_types, request_id, seconds, detail`, failures first. Status is `GENERATED`, `SKIPPED` or `FAILED`.
+- **PDFs** are named after the application (characters other than letters, digits, `.`, `_`, `-` become `_`; Windows device names such as `CON` get a leading `_`). Two apps that clean up to the same name get `_<app id>` added. Existing files with the same name are replaced.
+- **`summary.csv`**: `app, status, file, scan_types, request_id, seconds, detail`, failures first. Status is `GENERATED`, `SKIPPED` or `FAILED`. Values starting with `=`, `+`, `-` or `@` get a leading `'` so spreadsheets don't run them as formulas.
 - **GitHub Actions**: the same table goes to the job summary.
 - A report is written only after it downloads completely and starts with `%PDF-`. Partial downloads are deleted.
 
@@ -191,17 +193,14 @@ reports/
 |---|---|
 | `0` | Every report was generated. Apps skipped from a collection, pattern or filter don't count. |
 | `1` | At least one report failed, or an app named with `--app` / `--apps-file` got no report (not found, no published scan, outside `--scanned-within`). |
-| `2` | Nothing could run: missing or rejected credentials (HTTP 401), Federal region, bad flags, no apps matched. |
+| `2` | Nothing could run: missing or rejected credentials (HTTP 401), Federal region, bad flags, collection not found, no apps matched. |
 | `130` | Interrupted. `summary.csv` is still written. |
 
 ## CI
 
-| Workflow | Use it for |
-|---|---|
-| [`.github/workflows/pdf-reports.yml`](.github/workflows/pdf-reports.yml) | Monthly report pack plus a **Run workflow** form for one-off runs. Runs in your copy of this repo. PDFs are uploaded as a run artifact. |
-| [`examples/release-with-report.yml`](examples/release-with-report.yml) | In an application repo: on each GitHub release, run the policy scan, then attach that scan's PDF to the release. |
+[`.github/workflows/pdf-reports.yml`](.github/workflows/pdf-reports.yml) runs in your copy of this repo: a monthly report pack on a schedule, plus a **Run workflow** form for one-off runs. PDFs are uploaded as a run artifact and listed in the job summary. Setup: [docs/github-actions.md](docs/github-actions.md).
 
-Step-by-step setup: [docs/github-actions.md](docs/github-actions.md).
+Any other pipeline runs the same command; the exit codes above decide whether the job fails.
 
 ## Limitations
 

@@ -1,5 +1,7 @@
 # How it works
 
+**English** | [Español](es/how-it-works.md)
+
 ## Pipeline
 
 | Step | API call | What happens |
@@ -19,9 +21,12 @@ An app is skipped, with the reason in `summary.csv`, when:
 | Reason | Cause |
 |---|---|
 | `application not found or no access` | No profile with that exact name (case-insensitive) is visible to the account. |
-| `no published policy scan` | The profile lists scans, none with a published status. |
+| `no published policy scan` | The profile lists scans, none with a published status (not checked with `--sca-only`). |
 | `not in team ...` / `not in business unit ...` / `no tag ...` | Outside the filters. |
 | `latest scan ... is older than the --scanned-within window` | Latest published scan date on the profile is outside the window. |
+| `no scan date on the app profile` | `--scanned-within` is set and the profile has no scan date. |
+| `none of the chosen sections apply to this app's scan types` | Every chosen section is tied to a scan type the report doesn't cover, e.g. only `pentest` for an app without manual results. |
+| `application has no numeric id in the API response` | The Applications API returned the profile without the numeric `id` the Custom PDF API needs. |
 
 A skipped app fails the run (exit 1) only when you named it with `--app` or `--apps-file`.
 
@@ -89,5 +94,5 @@ Every switch is sent explicitly, so the report never depends on API defaults. `-
 | Monthly pack for leadership | `--collection "<name>" --preset executive --severity high` |
 | Hand developers their backlog | `--team <team> --preset developer --all-findings` |
 | Audit of mitigation decisions | `--match "*" --preset mitigations --scanned-within 365d` |
-| Report for the scan that just ran in CI | `--app "<name>" --scanned-within 3h` |
+| Report only if the policy scan just finished (in a pipeline, after the scan step) | `--app "<name>" --scanned-within 3h` |
 | Check a selection before a big run | add `--dry-run` |

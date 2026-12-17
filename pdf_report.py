@@ -79,6 +79,7 @@ MAX_RETRIES = 5
 RETRY_STATUSES = {500, 502, 503, 504}
 RATE_PER_MINUTE = 400
 PAGE_SIZE = 500
+NAME_LOOKUP_LIMIT = 10
 POLL_START = 5.0
 POLL_MAX = 30.0
 
@@ -269,13 +270,15 @@ class Client:
         query = dict(params or {})
         query.setdefault("size", PAGE_SIZE)
         page = 0
+        previous_first = None
         while page < 10000:
             query["page"] = page
             body = self.get_json(path, query)
             embedded = body.get("_embedded")
             batch = embedded.get(key) if isinstance(embedded, dict) else None
-            if not isinstance(batch, list) or not batch:
+            if not isinstance(batch, list) or not batch or batch[0] == previous_first:
                 break
+            previous_first = batch[0]
             items.extend(x for x in batch if isinstance(x, dict))
             info = body.get("page")
             if not isinstance(info, dict):
@@ -403,9 +406,14 @@ def read_apps_file(path: str) -> List[str]:
     return names
 
 
+WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{i}" for p in ("COM", "LPT") for i in range(1, 10)}
+
+
 def safe_filename(name: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
-    return (cleaned or "app")[:120]
+    cleaned = (re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "app")[:120]
+    if cleaned.split(".")[0].upper() in WINDOWS_RESERVED:
+        cleaned = "_" + cleaned
+    return cleaned
 
 
 @dataclass
@@ -483,7 +491,7 @@ class Inventory:
             c for c in self.client.get_pages("/appsec/v1/collections", "collections", {"name": name.strip()})
             if str(c.get("name", "")).strip().lower() == wanted
         ]
-        if not found:
+        if not found or not found[0].get("guid"):
             raise FatalError(f"Collection not found or not visible to this account: {name}")
         guid = found[0].get("guid")
         assets = self.client.get_pages(f"/appsec/v1/collections/{guid}/assets", "assets")
@@ -530,7 +538,7 @@ def resolve_targets(inv: Inventory, sel: Selection, opts: ReportOptions, log: Ca
         seen[key] = target
         targets.append(target)
 
-    if sel.patterns or (not sel.names and not sel.collections):
+    if sel.patterns or len(sel.names) > NAME_LOOKUP_LIMIT or (not sel.names and not sel.collections):
         log("Loading application list...")
         inv.all()
     for name in sel.names:
@@ -581,6 +589,9 @@ def resolve_targets(inv: Inventory, sel: Selection, opts: ReportOptions, log: Ca
             t.scan_types, t.scan_types_note = list(opts.scan_types), "--scan-types"
         else:
             t.scan_types, t.scan_types_note = detect_scan_types(t.app)
+    for t in targets:
+        if not t.skip and t.app is not None and not effective_sections(opts, t.scan_types):
+            t.skip = "none of the chosen sections apply to this app's scan types"
     targets.sort(key=lambda t: t.name.lower())
     return targets
 
@@ -665,7 +676,8 @@ class Runner:
 
     def download(self, url: str, dest: Path) -> int:
         full = url if url.startswith(("http://", "https://")) else urljoin(self.client.base + "/", url.lstrip("/"))
-        same_host = urlparse(full).netloc.lower() == urlparse(self.client.base).netloc.lower()
+        target, base = urlparse(full), urlparse(self.client.base)
+        same_host = target.netloc.lower() == base.netloc.lower() and target.scheme == base.scheme
         resp = self.client.request("GET", full, signed=same_host, stream=True, timeout=300)
         tmp = dest.with_name(dest.name + ".part")
         size = 0
@@ -745,7 +757,8 @@ class Runner:
         ]
         if not work:
             return results
-        self.log(f"Generating {len(work)} report(s), {self.parallel} at a time...")
+        if not self.quiet:
+            self.log(f"Generating {len(work)} report(s), {self.parallel} at a time...")
         pool = ThreadPoolExecutor(max_workers=self.parallel)
         futures = {pool.submit(self.generate, t, i, len(work)): t for i, t in enumerate(work, 1)}
         pending = set(futures)
@@ -772,6 +785,11 @@ class Runner:
         return results
 
 
+def csv_cell(value: object) -> str:
+    text = str(value)
+    return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
 def write_summary(results: List[Result], out_dir: Path) -> Path:
     path = out_dir / "summary.csv"
     rows = sorted(results, key=lambda r: (r.status != "FAILED", r.status != "SKIPPED", r.name.lower()))
@@ -779,7 +797,10 @@ def write_summary(results: List[Result], out_dir: Path) -> Path:
         writer = csv.writer(fh)
         writer.writerow(["app", "status", "file", "scan_types", "request_id", "seconds", "detail"])
         for r in rows:
-            writer.writerow([r.name, r.status, Path(r.file).name if r.file else "", r.scan_types, r.request_id, r.seconds, r.detail])
+            writer.writerow([
+                csv_cell(r.name), r.status, csv_cell(Path(r.file).name if r.file else ""),
+                r.scan_types, r.request_id, r.seconds, csv_cell(r.detail),
+            ])
     return path
 
 
@@ -888,6 +909,8 @@ def default_timezone() -> str:
 def quote(arg: str) -> str:
     if re.fullmatch(r"[A-Za-z0-9._/:=,+-]+", arg):
         return arg
+    if re.search(r"[$`\"!]", arg) and "'" not in arg:
+        return "'" + arg + "'"
     return '"' + arg.replace('"', '\\"') + '"'
 
 
@@ -1132,15 +1155,17 @@ class Interactive:
         if not raw or not re.fullmatch(r"[\d,\s-]+", raw):
             return None
         nums: List[int] = []
+        seen = set()
         for part in raw.replace(" ", "").split(","):
             if not part:
                 continue
             m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
             if not m:
                 return None
-            lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
-            for n in range(min(lo, hi), max(lo, hi) + 1):
-                if 1 <= n <= limit and n not in nums:
+            lo, hi = sorted((int(m.group(1)), int(m.group(2) or m.group(1))))
+            for n in range(max(lo, 1), min(hi, limit) + 1):
+                if n not in seen:
+                    seen.add(n)
                     nums.append(n)
         if not nums:
             print(f"  Numbers must be between 1 and {limit}.")
@@ -1161,7 +1186,7 @@ class Interactive:
                 counts[v] = counts.get(v, 0) + 1
         return [(k, f"{counts[k]} app(s)") for k in sorted(counts, key=str.lower)]
 
-    def choose_apps(self, sel: Selection, picked: List[str], cmd: List[str]) -> bool:
+    def choose_apps(self) -> Optional[Tuple[Selection, List[str]]]:
         choice = self.menu(
             "STEP 1 - Choose applications",
             [
@@ -1182,44 +1207,33 @@ class Interactive:
             raise FatalError("This account can't see any application profiles.")
         if choice == "1":
             names = self.pick("Applications", [(app_name(a), self.app_info(a)) for a in sorted(apps, key=lambda a: app_name(a).lower())], True)
-            for n in names:
-                if n not in picked:
-                    picked.append(n)
-                    sel.names.append(n)
-            return bool(names)
+            return (Selection(names=names), [f"--app {quote(n)}" for n in names]) if names else None
         if choice == "2":
             print("Loading collections...")
             colls = sorted({str(c.get("name", "")).strip() for c in self.inv.collections() if c.get("name")}, key=str.lower)
             if not colls:
                 print("  No collections visible to this account.")
-                return False
+                return None
             got = self.pick("Collections", [(c, "") for c in colls], False)
-            sel.collections += got
-            cmd += [f"--collection {quote(g)}" for g in got]
-            return bool(got)
+            return (Selection(collections=got), [f"--collection {quote(got[0])}"]) if got else None
         if choice in ("3", "4", "5"):
-            getter, flag, target = {
-                "3": (app_teams, "--team", sel.teams),
-                "4": (lambda a: [app_business_unit(a)] if app_business_unit(a) else [], "--business-unit", sel.business_units),
-                "5": (app_tags, "--tag", sel.tags),
+            getter, flag, field_name = {
+                "3": (app_teams, "--team", "teams"),
+                "4": (lambda a: [app_business_unit(a)] if app_business_unit(a) else [], "--business-unit", "business_units"),
+                "5": (app_tags, "--tag", "tags"),
             }[choice]
             items = self.grouped(getter)
             if not items:
                 print("  None found on the application profiles.")
-                return False
+                return None
             got = self.pick({"3": "Teams", "4": "Business units", "5": "Tags"}[choice], items, False)
-            target += got
-            cmd += [f"{flag} {quote(g)}" for g in got]
-            return bool(got)
+            return (Selection(**{field_name: got}), [f"{flag} {quote(got[0])}"]) if got else None
         pattern = self.ask("Name pattern (* matches anything, e.g. payments-*)")
         if not pattern:
-            return False
+            return None
         hits = [app_name(a) for a in apps if fnmatch.fnmatchcase(app_name(a).lower(), pattern.lower())]
         print(f"  {len(hits)} match: " + ", ".join(hits[:10]) + (" ..." if len(hits) > 10 else ""))
-        if hits:
-            sel.patterns.append(pattern)
-            cmd.append(f"--match {quote(pattern)}")
-        return bool(hits)
+        return (Selection(patterns=[pattern]), [f"--match {quote(pattern)}"]) if hits else None
 
     def choose_sections(self, cmd: List[str]) -> List[str]:
         names = list(PRESETS)
@@ -1263,30 +1277,65 @@ class Interactive:
             cmd.append("--exclude " + ",".join(removed))
         return [k for k in keys if k in chosen]
 
+    def ask_scan_types(self) -> Optional[List[str]]:
+        while True:
+            try:
+                return parse_scan_types(self.ask("Scan types: auto, or a list like static,sca", "auto"))
+            except FatalError as exc:
+                print(f"  {exc}")
+
+    def combine(self, parts: List[Tuple[Selection, List[str]]], opts: ReportOptions) -> Tuple[List[Target], Optional[List[str]]]:
+        log = lambda m: print(m, flush=True)
+        if len(parts) == 1 and not parts[0][0].names:
+            return resolve_targets(self.inv, parts[0][0], opts, log), parts[0][1]
+        if all(p[0].names for p in parts):
+            names: List[str] = []
+            for p in parts:
+                names += [n for n in p[0].names if n not in names]
+            return resolve_targets(self.inv, Selection(names=names), opts, log), None
+        merged: Dict[str, Target] = {}
+        for psel, _ in parts:
+            for t in resolve_targets(self.inv, psel, opts, log):
+                key = str(t.app.get("guid")) if t.app else "missing:" + t.name.lower()
+                if key in merged:
+                    merged[key].explicit = merged[key].explicit or t.explicit
+                else:
+                    merged[key] = t
+        return sorted(merged.values(), key=lambda t: t.name.lower()), None
+
     def run(self) -> int:
         print(f"Veracode PDF Report Fetcher {VERSION}   API: {self.client.base}")
-        sel = Selection()
-        picked: List[str] = []
-        cmd: List[str] = ["python pdf_report.py"]
+        parts: List[Tuple[Selection, List[str]]] = []
         while True:
-            if self.choose_apps(sel, picked, cmd) and not self.yes("Add more applications?", False):
+            part = self.choose_apps()
+            if part is None:
+                continue
+            parts.append(part)
+            if not self.yes("Add more applications?", False):
                 break
-        sections = self.choose_sections(cmd)
+        content: List[str] = []
+        sections = self.choose_sections(content)
         sev = self.menu("STEP 3 - Lowest severity to include", [(str(i), s) for i, s in enumerate(SEVERITIES, 1)], "1")
         severity = SEVERITIES[int(sev) - 1]
         if severity != "all":
-            cmd.append(f"--severity {severity}")
+            content.append(f"--severity {severity}")
         all_findings = self.menu(
             "Which findings?", [("1", "Only findings that affect policy (Veracode default)"), ("2", "Every finding")], "1"
         ) == "2"
         if all_findings:
-            cmd.append("--all-findings")
-        types_raw = self.ask("Scan types: auto, or a list like static,sca", "auto")
-        scan_types = parse_scan_types(types_raw)
+            content.append("--all-findings")
+        scan_types = self.ask_scan_types()
         if scan_types:
-            cmd.append("--scan-types " + ",".join(t.lower() for t in scan_types))
-        opts = ReportOptions(sections, severity, scan_types, all_findings, False, (self.args.timezone or "").strip(), self.args.timeout)
-        targets = resolve_targets(self.inv, sel, opts, lambda m: print(m, flush=True))
+            content.append("--scan-types " + ",".join(t.lower() for t in scan_types))
+        opts = ReportOptions(
+            sections=sections,
+            severity=severity,
+            scan_types=scan_types,
+            all_findings=all_findings,
+            timezone=(self.args.timezone or "").strip(),
+            timeout_minutes=self.args.timeout,
+        )
+        targets, select = self.combine(parts, opts)
         ready = [t for t in targets if not t.skip]
         print(f"\n{len(ready)} report(s) to generate" + (f", {len(targets) - len(ready)} skipped" if len(ready) != len(targets) else ""))
         for t in targets:
@@ -1296,19 +1345,20 @@ class Interactive:
             return EXIT_PARTIAL
         default_out = self.args.output or str(Path("pdf_reports") / datetime.now().strftime("%Y-%m-%d_%H%M%S"))
         out = self.ask("Output folder", default_out)
-        if picked:
-            if len(picked) <= 5:
-                cmd[1:1] = [f"--app {quote(n)}" for n in picked]
+        if select is None:
+            names = [t.name for t in ready]
+            if len(names) <= 5:
+                select = [f"--app {quote(n)}" for n in names]
             else:
                 Path(out).mkdir(parents=True, exist_ok=True)
                 apps_txt = Path(out) / "apps.txt"
-                apps_txt.write_text("\n".join(picked) + "\n", encoding="utf-8")
-                cmd.insert(1, f"--apps-file {quote(str(apps_txt))}")
+                apps_txt.write_text("\n".join(names) + "\n", encoding="utf-8")
+                select = [f"--apps-file {quote(str(apps_txt))}"]
         print("\nSame run without menus (for scripts and CI):")
-        print("  " + " ".join(cmd + [f"--output {quote(out)}"]))
+        print("  " + " ".join(["python pdf_report.py"] + select + content + [f"--output {quote(out)}"]))
         if not self.yes(f"\nGenerate {len(ready)} report(s) now?"):
             return EXIT_OK
-        return execute(self.client, sel, opts, out, self.args.parallel, False, self.args.quiet, targets)
+        return execute(self.client, Selection(), opts, out, self.args.parallel, False, self.args.quiet, targets)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
