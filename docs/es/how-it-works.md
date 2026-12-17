@@ -85,7 +85,7 @@ Todos los interruptores se envían de forma explícita, así que el informe nunc
 
 ## Región
 
-`--region auto` lee el prefijo del API ID: sin prefijo o con prefijo global es US (`api.veracode.com`), con prefijo EU es EU (`api.veracode.eu`), y con prefijo Federal termina con salida 2, porque la Custom PDF API no está disponible allí. `VERACODE_API_BASE_URL` sustituye el host (para proxies y pruebas locales).
+`--region auto` lee el prefijo del API ID: sin prefijo o con prefijo global es US (`api.veracode.com`), con prefijo EU es EU (`api.veracode.eu`), y con prefijo Federal termina con salida 2, porque la Custom PDF API no está disponible allí. `VERACODE_API_BASE_URL` sustituye el host, por ejemplo para pasar por un proxy.
 
 ## Elegir flags
 

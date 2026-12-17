@@ -85,7 +85,7 @@ Every switch is sent explicitly, so the report never depends on API defaults. `-
 
 ## Region
 
-`--region auto` reads the prefix of the API ID: no prefix or a global prefix means US (`api.veracode.com`), an EU prefix means EU (`api.veracode.eu`), a Federal prefix stops with exit 2, since the Custom PDF API isn't available there. `VERACODE_API_BASE_URL` overrides the host (for proxies and local testing).
+`--region auto` reads the prefix of the API ID: no prefix or a global prefix means US (`api.veracode.com`), an EU prefix means EU (`api.veracode.eu`), a Federal prefix stops with exit 2, since the Custom PDF API isn't available there. `VERACODE_API_BASE_URL` overrides the host, for example to go through a proxy.
 
 ## Choosing flags
 

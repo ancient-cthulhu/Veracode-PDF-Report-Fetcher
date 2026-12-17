@@ -1041,7 +1041,7 @@ def execute(client: Client, sel: Selection, opts: ReportOptions, out: Optional[s
     out_dir = Path(out) if out else Path("pdf_reports") / datetime.now().strftime("%Y-%m-%d_%H%M%S")
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
-        probe = out_dir / ".write_test"
+        probe = out_dir / ".write_check"
         probe.write_bytes(b"")
         probe.unlink()
     except OSError as exc:

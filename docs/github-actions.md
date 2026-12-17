@@ -43,7 +43,7 @@ Example: `PDF_REPORT_COLLECTION=PCI Apps` and `PDF_REPORT_PRESET=executive` runs
 
 To change the day or time, edit the `cron` line in `.github/workflows/pdf-reports.yml`.
 
-## 4. Test it
+## 4. Run it once
 
 **Actions > Veracode PDF reports > Run workflow.** Fill in an application name, tick **Only show what would be generated** for a first check, then run it again without it.
 

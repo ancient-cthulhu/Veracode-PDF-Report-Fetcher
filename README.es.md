@@ -72,23 +72,6 @@ python pdf_report.py --app "Payments API" --scan-types static,sca --timezone Ame
 python pdf_report.py --list-sections
 ```
 
-Ejecución de ejemplo contra el servidor de pruebas local (`--collection "PCI Apps" --preset executive --output reports`; los informes reales son más grandes que estos archivos de prueba):
-
-```text
-Collection 'PCI Apps': 3 application(s)
-Generating 2 report(s), 4 at a time...
-[1/2] payments-api: submitted (static,sca)
-[2/2] payments-web: submitted (static,dynamic,sca)
-[1/2] payments-api: saved payments-api.pdf (2 KB)
-[2/2] payments-web: saved payments-web.pdf (2 KB)
-
-Summary: 2 generated, 1 skipped
-  SKIPPED  payments-batch  no published policy scan
-
-Reports: reports
-Summary: reports/summary.csv
-```
-
 El final de una sesión interactiva:
 
 ```text
