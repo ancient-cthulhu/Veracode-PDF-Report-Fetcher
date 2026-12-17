@@ -1,0 +1,81 @@
+name: Release with Veracode report
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  scan-and-report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      APP_NAME: ${{ github.event.repository.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Package source
+        run: zip -r app.zip . -x '.git/*' '.github/*'
+
+      - name: Veracode policy scan
+        uses: veracode/uploadandscan-action@91983ea6d3bf7742965d4771479d0a8344337389 # v0.2.4
+        with:
+          appname: ${{ env.APP_NAME }}
+          createprofile: true
+          filepath: app.zip
+          version: ${{ github.event.release.tag_name }}
+          vid: ${{ secrets.VERACODE_API_ID }}
+          vkey: ${{ secrets.VERACODE_API_KEY }}
+          scantimeout: 60
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: ${{ !cancelled() }}
+        with:
+          python-version: "3.12"
+
+      - name: Get the report script
+        if: ${{ !cancelled() }}
+        env:
+          SCRIPT_URL: ${{ vars.PDF_REPORT_FETCHER_URL }}
+          SCRIPT_TOKEN: ${{ secrets.PDF_REPORT_FETCHER_TOKEN }}
+        run: |
+          if [ -z "$SCRIPT_URL" ]; then echo "::error::Set the PDF_REPORT_FETCHER_URL repository variable"; exit 1; fi
+          auth=()
+          if [ -n "$SCRIPT_TOKEN" ]; then auth=(-H "Authorization: Bearer $SCRIPT_TOKEN"); fi
+          curl -fsSL "${auth[@]}" "$SCRIPT_URL" -o pdf_report.py
+          if [ "$(head -n 1 pdf_report.py)" != "#!/usr/bin/env python3" ]; then
+            echo "::error::PDF_REPORT_FETCHER_URL did not return pdf_report.py. Use the raw file URL."
+            exit 1
+          fi
+          pip install "requests>=2.31" "veracode-api-signing>=24.11.0"
+
+      - name: Generate the PDF report
+        if: ${{ !cancelled() }}
+        env:
+          VERACODE_API_ID: ${{ secrets.VERACODE_API_ID }}
+          VERACODE_API_KEY: ${{ secrets.VERACODE_API_KEY }}
+        run: python pdf_report.py --app "$APP_NAME" --scanned-within 3h --preset full --output reports
+
+      - name: Attach the report to the release
+        if: ${{ !cancelled() && hashFiles('reports/*.pdf') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          pdf=$(ls reports/*.pdf | head -n 1)
+          cp "$pdf" "veracode-report-${TAG}.pdf"
+          gh release upload "$TAG" "veracode-report-${TAG}.pdf" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Keep the run files
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veracode-report
+          path: reports/
+          if-no-files-found: ignore
