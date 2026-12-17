@@ -10,7 +10,7 @@ Descarga los informes Custom PDF de Veracode de uno o muchos perfiles de aplicac
 
 - **Basada en la Custom PDF REST API de Veracode**: las mismas secciones que eliges en **Download > Customizable Report** en la página de resultados, con los hallazgos de SCA junto a los resultados estáticos, dinámicos y manuales.
 - **Muchos informes en una ejecución**: elige aplicaciones por nombre, archivo de aplicaciones, colección, patrón de nombre, equipo, unidad de negocio o etiqueta. Hasta 10 informes se generan a la vez.
-- **Presets en lugar de 14 interruptores de sección**: `full`, `executive`, `developer`, `mitigations`, y después `--include` / `--exclude` para secciones sueltas.
+- **Presets en lugar de 14 interruptores de sección**: `full`, `executive`, `developer`, `mitigations`, `audit`, cada uno pensado para quien lee el informe, y después `--include` / `--exclude` para secciones sueltas. Todos los presets empiezan por si la aplicación cumple la política.
 - **Los menús te muestran el comando**: el modo interactivo termina imprimiendo la misma ejecución como flags, lista para pegar en un script o pipeline.
 - **Lista para CI**: sin preguntas cuando pasas flags, un `summary.csv` por ejecución, un resumen del job en GitHub Actions y códigos de salida que solo fallan el job cuando falta un informe que pediste.
 
@@ -75,15 +75,21 @@ python pdf_report.py --list-sections
 El final de una sesión interactiva:
 
 ```text
-2 report(s) to generate
-  + payments-api
-  + payments-web
-Output folder [pdf_reports/2026-12-16_224455]: reports
+── Step 4 of 4: Review and generate ─────────────────────────────
+  Apps        2 reports to generate
+              + payments-api
+              + payments-web
+  Content     Developer preset, 6 sections
+  Severity    high and above
+  Findings    only findings that affect policy (Veracode default)
+  Scan types  auto, from each app's published scans
 
-Same run without menus (for scripts and CI):
-  python pdf_report.py --app payments-api --app payments-web --preset executive --include changes --output reports
+Save reports to [pdf_reports/2026-12-16_234713]: reports
 
-Generate 2 report(s) now? (Y/n):
+Same run without menus, for scripts and CI:
+  python pdf_report.py --app payments-api --app payments-web --preset developer --severity high --output reports
+
+Generate 2 reports now? (Y/n):
 ```
 
 ## Elegir aplicaciones
@@ -98,29 +104,32 @@ Los nombres no distinguen mayúsculas. `--match` admite los comodines `*` y `?`.
 
 ## Contenido del informe
 
-| Preset | Secciones |
-|---|---|
-| `full` (por defecto) | Todas las secciones de abajo |
-| `executive` | summary, policy, findings-summary |
-| `developer` | findings-summary, findings-details, flaw-categories, sca-details, changes |
-| `mitigations` | summary, policy, proposed-mitigations, approved-mitigations, rejected-mitigations |
+| Preset | Para | Qué responde |
+|---|---|---|
+| `full` (por defecto) | Cualquiera | Todo (las 14 secciones) |
+| `executive` | Dirección | Si la aplicación cumple la política y qué queda abierto |
+| `developer` | Desarrolladores | Si cumple la política, y después cada hallazgo en detalle con las descripciones de categorías de fallos y el detalle de SCA |
+| `mitigations` | Revisores de seguridad | Resultado de la política y todas las mitigaciones propuestas, aprobadas y rechazadas |
+| `audit` | Auditoría, cumplimiento | Resultado de la política, lista de hallazgos, mitigaciones aprobadas, cómo se hizo cada escaneo, metodología de Veracode |
 
-| Sección | En el PDF |
-|---|---|
-| `summary` | Resumen ejecutivo |
-| `policy` | Evaluación de la política |
-| `findings-summary` | Lista resumida de hallazgos |
-| `findings-details` | Detalle de cada hallazgo |
-| `flaw-categories` | Descripción de las categorías de fallos de Veracode |
-| `sca-details` | Detalle de las vulnerabilidades de SCA (solo con resultados de SCA) |
-| `changes` | Cambios de configuración del escaneo desde el último escaneo |
-| `static-details` | Configuración del escaneo estático (solo con resultados estáticos) |
-| `dynamic-details` | Configuración del escaneo dinámico (solo con resultados dinámicos) |
-| `pentest` | Resumen de la prueba de penetración manual (solo con resultados manuales) |
-| `proposed-mitigations` | Hallazgos con mitigaciones propuestas |
-| `approved-mitigations` | Hallazgos con mitigaciones aprobadas |
-| `rejected-mitigations` | Hallazgos con mitigaciones rechazadas |
-| `methodology` | Metodología de Veracode |
+| Sección | En el PDF | full | executive | developer | mitigations | audit |
+|---|---|:-:|:-:|:-:|:-:|:-:|
+| `summary` | Resumen ejecutivo | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `policy` | Evaluación de la política (cumple o no) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `findings-summary` | Lista de hallazgos | ✓ | ✓ | ✓ | | ✓ |
+| `findings-details` | Detalle de cada hallazgo | ✓ | | ✓ | | |
+| `flaw-categories` | Descripción de las categorías de fallos | ✓ | | ✓ | | |
+| `sca-details` | Detalle de las vulnerabilidades de código abierto (SCA) (solo con resultados de SCA) | ✓ | | ✓ | | |
+| `changes` | Cambios desde el último escaneo | ✓ | | | | ✓ |
+| `static-details` | Detalle del escaneo estático (solo con resultados estáticos) | ✓ | | | | ✓ |
+| `dynamic-details` | Detalle del escaneo dinámico (solo con resultados dinámicos) | ✓ | | | | ✓ |
+| `pentest` | Resumen de la prueba de penetración manual (solo con resultados manuales) | ✓ | | | | ✓ |
+| `proposed-mitigations` | Hallazgos con mitigaciones propuestas | ✓ | | | ✓ | |
+| `approved-mitigations` | Hallazgos con mitigaciones aprobadas | ✓ | | | ✓ | ✓ |
+| `rejected-mitigations` | Hallazgos con mitigaciones rechazadas | ✓ | | | ✓ | |
+| `methodology` | Metodología de Veracode | ✓ | | | | ✓ |
+
+`--list-sections` imprime la misma tabla.
 
 **Tipos de escaneo:** por defecto cada informe cubre todos los tipos de escaneo publicados de la aplicación (static, dynamic, manual) más SCA cuando el perfil tiene resultados de SCA. Las secciones de un tipo de escaneo que el informe no cubre se desactivan para esa aplicación.
 
@@ -144,7 +153,7 @@ Los nombres no distinguen mayúsculas. `--match` admite los comodines `*` y `?`.
 | `--all-findings` | Lista todos los hallazgos en lugar de solo los que afectan a la política. |
 | `--sca-only` | Informe solo de SCA (modo SCA independiente de Veracode). |
 | `--timezone ZONE` | Zona horaria de las fechas del informe, p. ej. `Europe/Madrid`. Por defecto: la variable de entorno `TZ`, si no UTC. |
-| `--list-sections` | Imprime las secciones y los presets y termina. |
+| `--list-sections` | Imprime los presets y qué secciones incluye cada uno, y termina. |
 | `--output`, `-o DIR` | Carpeta para los PDF y `summary.csv`. Por defecto `pdf_reports/<fecha_hora>/`. |
 | `--region`, `-r` | `auto` (por defecto, según las credenciales), `us` o `eu`. |
 | `--parallel N` | Informes que se generan a la vez, de 1 a 10. Por defecto 4. |
@@ -169,6 +178,7 @@ reports/
 - **`summary.csv`**: `app, status, file, scan_types, request_id, seconds, detail`, con los fallos primero. El estado es `GENERATED`, `SKIPPED` o `FAILED`. Los valores que empiezan por `=`, `+`, `-` o `@` llevan un `'` delante para que las hojas de cálculo no los ejecuten como fórmulas.
 - **GitHub Actions**: la misma tabla va al resumen del job.
 - Un informe solo se escribe cuando se ha descargado entero y empieza por `%PDF-`. Las descargas parciales se borran.
+- **Progreso**: una línea por informe al empezar y al guardarse. En una terminal, una línea de estado muestra el tiempo transcurrido y cuántos informes están guardados, en preparación o en cola; en los logs de CI ese estado se imprime una vez por minuto. Los colores se desactivan cuando la salida se redirige a un archivo; define `NO_COLOR=1` para desactivarlos siempre.
 
 ## Códigos de salida
 

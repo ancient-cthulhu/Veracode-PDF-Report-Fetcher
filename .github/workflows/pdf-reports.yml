@@ -21,9 +21,9 @@ on:
         description: Name pattern, e.g. payments-*
         required: false
       preset:
-        description: Report sections
+        description: Report content (who it's for)
         type: choice
-        options: [full, executive, developer, mitigations]
+        options: [full, executive, developer, mitigations, audit]
         default: full
       severity:
         description: Lowest severity to include
