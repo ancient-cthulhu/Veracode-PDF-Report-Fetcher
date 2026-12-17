@@ -1,0 +1,1354 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import csv
+import fnmatch
+import json
+import os
+import random
+import re
+import sys
+import threading
+import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import urljoin, urlparse
+
+try:
+    import requests
+    from veracode_api_signing.credentials import get_credentials
+    from veracode_api_signing.exceptions import VeracodeCredentialsError
+    from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
+    from veracode_api_signing.regions import get_region_for_api_credential
+except ImportError:
+    print("Missing packages. Run: pip install -r requirements.txt", file=sys.stderr)
+    sys.exit(2)
+
+VERSION = "1.0.0"
+
+REGIONS = {"us": "https://api.veracode.com", "eu": "https://api.veracode.eu"}
+REGION_ALIASES = {"us": "us", "commercial": "us", "eu": "eu", "european": "eu", "federal": "federal", "fedramp": "federal"}
+
+SECTIONS: Dict[str, Tuple[str, str]] = {
+    "summary": ("executive_summary", "Executive summary"),
+    "policy": ("policy_evaluation", "Policy evaluation"),
+    "findings-summary": ("findings_summary", "Summary list of findings"),
+    "findings-details": ("findings_details", "Details for each finding"),
+    "flaw-categories": ("flaw_category_details", "Veracode flaw category descriptions"),
+    "sca-details": ("sca_vulnerability_details", "SCA vulnerability details"),
+    "changes": ("changes_from_last_scan", "Scan configuration changes since the last scan"),
+    "static-details": ("static_scan_details", "Static scan configuration"),
+    "dynamic-details": ("dynamic_scan_details", "Dynamic scan configuration"),
+    "pentest": ("penetration_test_summary", "Manual penetration test summary"),
+    "proposed-mitigations": ("proposed_mitigated_findings", "Findings with proposed mitigations"),
+    "approved-mitigations": ("approved_mitigated_findings", "Findings with approved mitigations"),
+    "rejected-mitigations": ("rejected_mitigated_findings", "Findings with rejected mitigations"),
+    "methodology": ("veracode_methodology", "Veracode methodology"),
+}
+
+PRESETS: Dict[str, Tuple[List[str], str]] = {
+    "full": (list(SECTIONS), "Every section"),
+    "executive": (["summary", "policy", "findings-summary"], "Executive summary, policy evaluation, findings list"),
+    "developer": (
+        ["findings-summary", "findings-details", "flaw-categories", "sca-details", "changes"],
+        "Findings list and details, flaw categories, SCA details, scan changes",
+    ),
+    "mitigations": (
+        ["summary", "policy", "proposed-mitigations", "approved-mitigations", "rejected-mitigations"],
+        "Executive summary, policy evaluation, proposed/approved/rejected mitigations",
+    ),
+}
+
+SECTION_SCAN_TYPE = {
+    "static-details": "STATIC",
+    "dynamic-details": "DYNAMIC",
+    "pentest": "MANUAL",
+    "sca-details": "SCA",
+}
+
+SCAN_TYPES = ["STATIC", "DYNAMIC", "MANUAL", "SCA"]
+API_SCAN_TYPE = {"STATIC": "Static", "DYNAMIC": "Dynamic", "MANUAL": "Manual", "SCA": "SCA"}
+SEVERITIES = ["all", "very-high", "high", "medium", "low", "very-low"]
+PUBLISHED = {"PUBLISHED", "PUBLISHED_TO_VENDOR", "PUBLISHED_TO_ENTERPRISE", "PUBLISHED_TO_ENTERPRISEINT"}
+
+MAX_RETRIES = 5
+RETRY_STATUSES = {500, 502, 503, 504}
+RATE_PER_MINUTE = 400
+PAGE_SIZE = 500
+POLL_START = 5.0
+POLL_MAX = 30.0
+
+EXIT_OK, EXIT_PARTIAL, EXIT_FATAL, EXIT_INTERRUPTED = 0, 1, 2, 130
+
+CREDENTIALS_HELP = (
+    "Veracode API credentials are missing or malformed. Set VERACODE_API_ID and VERACODE_API_KEY, "
+    "or create ~/.veracode/credentials."
+)
+
+
+class FatalError(Exception):
+    pass
+
+
+class ApiError(Exception):
+    def __init__(self, status: Optional[int], message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class RateLimiter:
+    def __init__(self, per_minute: int) -> None:
+        self.capacity = float(per_minute)
+        self.tokens = float(per_minute)
+        self.rate = per_minute / 60.0
+        self.updated = time.monotonic()
+        self.paused_until = 0.0
+        self.lock = threading.Lock()
+
+    def acquire(self) -> None:
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(self.capacity, self.tokens + (now - self.updated) * self.rate)
+                self.updated = now
+                wait = max(self.paused_until - now, 0.0)
+                if not wait and self.tokens >= 1:
+                    self.tokens -= 1
+                    return
+                if not wait:
+                    wait = (1 - self.tokens) / self.rate
+            time.sleep(max(wait, 0.01))
+
+    def pause(self, seconds: float) -> None:
+        with self.lock:
+            self.paused_until = max(self.paused_until, time.monotonic() + seconds)
+
+
+def parse_retry_after(value: Optional[str]) -> float:
+    if not value:
+        return 5.0
+    try:
+        return max(float(value), 1.0)
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        when = parsedate_to_datetime(value)
+        return max((when - datetime.now(timezone.utc)).total_seconds(), 1.0)
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def backoff(attempt: int) -> float:
+    return min(2 ** attempt, 30) + random.uniform(0.1, 1.0)
+
+
+def error_detail(resp: requests.Response) -> str:
+    try:
+        body = resp.json()
+    except ValueError:
+        text = (resp.text or "").strip()
+        if text.startswith("<"):
+            return f"HTTP {resp.status_code} (non-JSON response)"
+        return f"HTTP {resp.status_code}: {text[:300]}" if text else f"HTTP {resp.status_code}"
+    parts: List[str] = []
+    if isinstance(body, dict):
+        embedded = body.get("_embedded")
+        if isinstance(embedded, dict) and isinstance(embedded.get("errors"), list) and embedded["errors"]:
+            first = embedded["errors"][0]
+            if isinstance(first, dict):
+                parts.append(str(first.get("detail") or first.get("title") or ""))
+        for key in ("detail", "title", "message"):
+            if body.get(key) and str(body[key]) not in parts:
+                parts.append(str(body[key]))
+                break
+        errors = body.get("errors")
+        if isinstance(errors, dict) and errors:
+            parts.append("; ".join(f"{k}: {v}" for k, v in errors.items()))
+    message = " - ".join(p for p in parts if p)
+    return f"HTTP {resp.status_code}: {message[:400]}" if message else f"HTTP {resp.status_code}"
+
+
+class Client:
+    def __init__(self, base_url: str, per_minute: int = RATE_PER_MINUTE) -> None:
+        self.base = base_url.rstrip("/")
+        self.limiter = RateLimiter(per_minute)
+        self.local = threading.local()
+        self.auth = RequestsAuthPluginVeracodeHMAC()
+        self.sessions: List[requests.Session] = []
+        self.sessions_lock = threading.Lock()
+
+    def session(self) -> requests.Session:
+        sess = getattr(self.local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers["User-Agent"] = f"Veracode-PDF-Report-Fetcher/{VERSION}"
+            self.local.session = sess
+            with self.sessions_lock:
+                self.sessions.append(sess)
+        return sess
+
+    def close(self) -> None:
+        with self.sessions_lock:
+            for sess in self.sessions:
+                sess.close()
+            self.sessions.clear()
+
+    def request(
+        self,
+        method: str,
+        target: str,
+        *,
+        params: Optional[dict] = None,
+        json_body: Optional[dict] = None,
+        headers: Optional[dict] = None,
+        signed: bool = True,
+        stream: bool = False,
+        timeout: int = 60,
+    ) -> requests.Response:
+        url = target if target.startswith(("http://", "https://")) else self.base + target
+        for attempt in range(MAX_RETRIES + 1):
+            self.limiter.acquire()
+            try:
+                resp = self.session().request(
+                    method,
+                    url,
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                    auth=self.auth if signed else None,
+                    stream=stream,
+                    timeout=timeout,
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                if attempt < MAX_RETRIES:
+                    time.sleep(backoff(attempt))
+                    continue
+                raise ApiError(None, f"network error: {exc.__class__.__name__}") from exc
+            except requests.RequestException as exc:
+                raise ApiError(None, f"request failed: {exc.__class__.__name__}") from exc
+            except (VeracodeCredentialsError, OSError) as exc:
+                raise FatalError(CREDENTIALS_HELP) from exc
+            if resp.status_code == 429 and attempt < MAX_RETRIES:
+                wait = parse_retry_after(resp.headers.get("Retry-After")) + random.uniform(0.1, 1.0)
+                self.limiter.pause(wait)
+                resp.close()
+                continue
+            if resp.status_code in RETRY_STATUSES and attempt < MAX_RETRIES:
+                resp.close()
+                time.sleep(backoff(attempt))
+                continue
+            if resp.status_code == 401:
+                raise FatalError(
+                    "Authentication failed (HTTP 401). Check VERACODE_API_ID / VERACODE_API_KEY "
+                    "and that --region matches your account."
+                )
+            if resp.status_code >= 400:
+                raise ApiError(resp.status_code, error_detail(resp))
+            return resp
+        raise ApiError(None, "retries exhausted")
+
+    def get_json(self, path: str, params: Optional[dict] = None) -> dict:
+        resp = self.request("GET", path, params=params)
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise ApiError(resp.status_code, f"invalid JSON from {path}") from exc
+        if not isinstance(body, dict):
+            raise ApiError(resp.status_code, f"unexpected response shape from {path}")
+        return body
+
+    def get_pages(self, path: str, key: str, params: Optional[dict] = None) -> List[dict]:
+        items: List[dict] = []
+        query = dict(params or {})
+        query.setdefault("size", PAGE_SIZE)
+        page = 0
+        while page < 10000:
+            query["page"] = page
+            body = self.get_json(path, query)
+            embedded = body.get("_embedded")
+            batch = embedded.get(key) if isinstance(embedded, dict) else None
+            if not isinstance(batch, list) or not batch:
+                break
+            items.extend(x for x in batch if isinstance(x, dict))
+            info = body.get("page")
+            if not isinstance(info, dict):
+                break
+            total = info.get("total_pages")
+            number = info.get("number", page)
+            if not isinstance(total, int) or not isinstance(number, int) or number + 1 >= total:
+                break
+            page += 1
+        return items
+
+
+def app_name(app: dict) -> str:
+    profile = app.get("profile")
+    if isinstance(profile, dict) and isinstance(profile.get("name"), str):
+        return profile["name"].strip()
+    return str(app.get("name") or "").strip()
+
+
+def app_teams(app: dict) -> List[str]:
+    profile = app.get("profile") if isinstance(app.get("profile"), dict) else {}
+    teams = profile.get("teams") if isinstance(profile.get("teams"), list) else []
+    return [str(t.get("team_name")).strip() for t in teams if isinstance(t, dict) and t.get("team_name")]
+
+
+def app_business_unit(app: dict) -> str:
+    profile = app.get("profile") if isinstance(app.get("profile"), dict) else {}
+    bu = profile.get("business_unit")
+    return str(bu.get("name") or "").strip() if isinstance(bu, dict) else ""
+
+
+def app_tags(app: dict) -> List[str]:
+    profile = app.get("profile") if isinstance(app.get("profile"), dict) else {}
+    tags = profile.get("tags")
+    if isinstance(tags, list):
+        return [str(t).strip() for t in tags if str(t).strip()]
+    if isinstance(tags, str):
+        return [t.strip() for t in tags.split(",") if t.strip()]
+    return []
+
+
+def parse_date(value: object) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    m = re.match(
+        r"^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?\s*(Z|[+-]\d{2}:?\d{2})?",
+        value.strip(),
+    )
+    if not m:
+        return None
+    y, mo, d, h, mi, s, tz = m.groups()
+    try:
+        dt = datetime(int(y), int(mo), int(d), int(h or 0), int(mi or 0), int(s or 0), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    if tz and tz != "Z":
+        sign = 1 if tz[0] == "+" else -1
+        digits = tz[1:].replace(":", "")
+        dt -= sign * timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
+    return dt
+
+
+def published_scans(app: dict) -> Optional[List[dict]]:
+    scans = app.get("scans")
+    if not isinstance(scans, list):
+        return None
+    return [s for s in scans if isinstance(s, dict) and str(s.get("status", "")).upper() in PUBLISHED]
+
+
+def last_scan_date(app: dict) -> Optional[datetime]:
+    dates = [parse_date(s.get("modified_date")) for s in (published_scans(app) or [])]
+    dates = [d for d in dates if d]
+    if dates:
+        return max(dates)
+    return parse_date(app.get("last_completed_scan_date"))
+
+
+def detect_scan_types(app: dict) -> Tuple[Optional[List[str]], str]:
+    scans = published_scans(app)
+    if scans is None:
+        return None, "app profile lists no scans; Veracode default (Static) used"
+    found = {str(s.get("scan_type", "")).upper() for s in scans}
+    types = [t for t in SCAN_TYPES if t in found]
+    profile = app.get("profile") if isinstance(app.get("profile"), dict) else {}
+    settings = profile.get("settings") if isinstance(profile.get("settings"), dict) else {}
+    sca_on = bool(settings.get("sca_enabled") or profile.get("upload_and_scan_sca_enabled"))
+    if "SCA" not in types and "STATIC" in types and sca_on:
+        types.append("SCA")
+    return (types or None), ("from published scans" if types else "no published scans found")
+
+
+def parse_duration(text: str) -> timedelta:
+    m = re.fullmatch(r"\s*(\d+)\s*([mhd])\s*", text.lower())
+    if not m:
+        raise argparse.ArgumentTypeError("use a number followed by m, h or d (for example 90d, 12h, 30m)")
+    value, unit = int(m.group(1)), m.group(2)
+    return {"m": timedelta(minutes=value), "h": timedelta(hours=value), "d": timedelta(days=value)}[unit]
+
+
+def split_list(values: Optional[List[str]]) -> List[str]:
+    out: List[str] = []
+    for value in values or []:
+        out.extend(v.strip() for v in value.split(",") if v.strip())
+    return out
+
+
+def read_apps_file(path: str) -> List[str]:
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as exc:
+        raise FatalError(f"Cannot read apps file {path}: {exc.strerror or exc}") from exc
+    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+        try:
+            if enc == "utf-16" and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                continue
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    names = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            names.append(line)
+    return names
+
+
+def safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    return (cleaned or "app")[:120]
+
+
+@dataclass
+class Selection:
+    names: List[str] = field(default_factory=list)
+    collections: List[str] = field(default_factory=list)
+    patterns: List[str] = field(default_factory=list)
+    teams: List[str] = field(default_factory=list)
+    business_units: List[str] = field(default_factory=list)
+    tags: List[str] = field(default_factory=list)
+    scanned_within: Optional[timedelta] = None
+
+    def empty(self) -> bool:
+        return not (self.names or self.collections or self.patterns or self.teams or self.business_units or self.tags)
+
+
+@dataclass
+class Target:
+    name: str
+    app: Optional[dict] = None
+    explicit: bool = False
+    skip: str = ""
+    scan_types: Optional[List[str]] = None
+    scan_types_note: str = ""
+
+
+@dataclass
+class ReportOptions:
+    sections: List[str]
+    severity: str = "all"
+    scan_types: Optional[List[str]] = None
+    all_findings: bool = False
+    sca_only: bool = False
+    timezone: str = ""
+    timeout_minutes: int = 30
+
+
+@dataclass
+class Result:
+    name: str
+    status: str
+    file: str = ""
+    scan_types: str = ""
+    request_id: str = ""
+    seconds: float = 0.0
+    detail: str = ""
+    explicit: bool = False
+
+
+class Inventory:
+    def __init__(self, client: Client) -> None:
+        self.client = client
+        self._apps: Optional[List[dict]] = None
+
+    def all(self) -> List[dict]:
+        if self._apps is None:
+            self._apps = self.client.get_pages("/appsec/v1/applications", "applications")
+        return self._apps
+
+    def find(self, name: str) -> Optional[dict]:
+        wanted = name.strip().lower()
+        pool = self._apps if self._apps is not None else self.client.get_pages(
+            "/appsec/v1/applications", "applications", {"name": name.strip()}
+        )
+        matches = [a for a in pool if app_name(a).lower() == wanted]
+        exact = [a for a in matches if app_name(a) == name.strip()]
+        return (exact or matches or [None])[0]
+
+    def collections(self) -> List[dict]:
+        return self.client.get_pages("/appsec/v1/collections", "collections")
+
+    def collection_apps(self, name: str) -> List[dict]:
+        wanted = name.strip().lower()
+        found = [
+            c for c in self.client.get_pages("/appsec/v1/collections", "collections", {"name": name.strip()})
+            if str(c.get("name", "")).strip().lower() == wanted
+        ]
+        if not found:
+            raise FatalError(f"Collection not found or not visible to this account: {name}")
+        guid = found[0].get("guid")
+        assets = self.client.get_pages(f"/appsec/v1/collections/{guid}/assets", "assets")
+        by_guid = {a.get("guid"): a for a in self.all() if a.get("guid")}
+        by_name = {app_name(a).lower(): a for a in self.all() if app_name(a)}
+        apps = []
+        for asset in assets:
+            asset_type = str(asset.get("type") or "APPLICATION").upper()
+            if asset_type not in ("APPLICATION", "APP"):
+                continue
+            asset_name = str(asset.get("name") or "").strip().lower()
+            app = by_guid.get(asset.get("guid")) if asset.get("guid") else None
+            if app is None and asset_name:
+                app = by_name.get(asset_name)
+            if app is not None and app not in apps:
+                apps.append(app)
+        return apps
+
+
+def matches_filters(app: dict, sel: Selection) -> str:
+    if sel.teams:
+        have = {t.lower() for t in app_teams(app)}
+        if not have & {t.lower() for t in sel.teams}:
+            return "not in team " + " / ".join(sel.teams)
+    if sel.business_units and app_business_unit(app).lower() not in {b.lower() for b in sel.business_units}:
+        return "not in business unit " + " / ".join(sel.business_units)
+    if sel.tags:
+        have = {t.lower() for t in app_tags(app)}
+        if not have & {t.lower() for t in sel.tags}:
+            return "no tag " + " / ".join(sel.tags)
+    return ""
+
+
+def resolve_targets(inv: Inventory, sel: Selection, opts: ReportOptions, log: Callable[[str], None]) -> List[Target]:
+    targets: List[Target] = []
+    seen: Dict[str, Target] = {}
+
+    def add(app: Optional[dict], name: str, explicit: bool, skip: str = "") -> None:
+        key = str(app.get("guid")) if app else "missing:" + name.lower()
+        if key in seen:
+            seen[key].explicit = seen[key].explicit or explicit
+            return
+        target = Target(name=app_name(app) if app else name, app=app, explicit=explicit, skip=skip)
+        seen[key] = target
+        targets.append(target)
+
+    if sel.patterns or (not sel.names and not sel.collections):
+        log("Loading application list...")
+        inv.all()
+    for name in sel.names:
+        app = inv.find(name)
+        add(app, name, True, "" if app else "application not found or no access")
+    for coll in sel.collections:
+        apps = inv.collection_apps(coll)
+        log(f"Collection '{coll}': {len(apps)} application(s)")
+        for app in apps:
+            add(app, app_name(app), False)
+    for pattern in sel.patterns:
+        hits = [a for a in inv.all() if fnmatch.fnmatchcase(app_name(a).lower(), pattern.lower())]
+        log(f"Pattern '{pattern}': {len(hits)} application(s)")
+        for app in hits:
+            add(app, app_name(app), False)
+    if not sel.names and not sel.collections and not sel.patterns:
+        for app in inv.all():
+            if not matches_filters(app, sel):
+                add(app, app_name(app), False)
+
+    now = datetime.now(timezone.utc)
+    for t in targets:
+        if t.skip or t.app is None:
+            continue
+        reason = matches_filters(t.app, sel)
+        if reason:
+            t.skip = reason
+            continue
+        if not isinstance(t.app.get("id"), int):
+            t.skip = "application has no numeric id in the API response"
+            continue
+        if sel.scanned_within is not None:
+            when = last_scan_date(t.app)
+            if when is None:
+                t.skip = "no scan date on the app profile"
+                continue
+            if now - when > sel.scanned_within:
+                t.skip = f"latest scan {when:%Y-%m-%d %H:%M} UTC is older than the --scanned-within window"
+                continue
+        if opts.sca_only:
+            t.scan_types, t.scan_types_note = ["SCA"], "--sca-only"
+            continue
+        scans = published_scans(t.app)
+        if scans is not None and not scans:
+            t.skip = "no published policy scan"
+            continue
+        if opts.scan_types:
+            t.scan_types, t.scan_types_note = list(opts.scan_types), "--scan-types"
+        else:
+            t.scan_types, t.scan_types_note = detect_scan_types(t.app)
+    targets.sort(key=lambda t: t.name.lower())
+    return targets
+
+
+def effective_sections(opts: ReportOptions, scan_types: Optional[List[str]]) -> List[str]:
+    chosen = [s for s in SECTIONS if s in opts.sections]
+    if scan_types:
+        chosen = [s for s in chosen if s not in SECTION_SCAN_TYPE or SECTION_SCAN_TYPE[s] in scan_types]
+    return chosen
+
+
+def build_payload(app_id: int, opts: ReportOptions, scan_types: Optional[List[str]]) -> dict:
+    payload: dict = {"app_id": app_id}
+    if scan_types:
+        payload["scan_types"] = [API_SCAN_TYPE[t] for t in scan_types]
+    payload["findings_severity_level"] = opts.severity.replace("-", "_")
+    payload["findings_impacting_policy"] = not opts.all_findings
+    on = set(effective_sections(opts, scan_types))
+    for key, (api_field, _) in SECTIONS.items():
+        payload[api_field] = key in on
+    payload["sca_standalone"] = opts.sca_only
+    return payload
+
+
+class Runner:
+    def __init__(self, client: Client, opts: ReportOptions, out_dir: Path, parallel: int, quiet: bool = False) -> None:
+        self.client = client
+        self.opts = opts
+        self.out_dir = out_dir
+        self.parallel = parallel
+        self.quiet = quiet
+        self.stop = threading.Event()
+        self.print_lock = threading.Lock()
+        self.used_names: Dict[str, str] = {}
+        self.name_lock = threading.Lock()
+        self.fatal: Optional[str] = None
+        self.interrupted = False
+
+    def log(self, msg: str) -> None:
+        with self.print_lock:
+            print(msg, flush=True)
+
+    def file_for(self, target: Target) -> Path:
+        base = safe_filename(target.name)
+        with self.name_lock:
+            key = base.lower()
+            guid = str(target.app.get("guid")) if target.app else target.name
+            if key in self.used_names and self.used_names[key] != guid:
+                base = f"{base}_{target.app.get('id')}"
+                key = base.lower()
+            self.used_names[key] = guid
+        return self.out_dir / f"{base}.pdf"
+
+    def headers(self) -> Optional[dict]:
+        return {"X-Timezone-Zoneid": self.opts.timezone} if self.opts.timezone else None
+
+    def poll(self, rid: str, deadline: float, started: float) -> str:
+        delay = POLL_START
+        while True:
+            if self.stop.wait(delay):
+                raise ApiError(None, "interrupted")
+            delay = min(delay * 1.5, POLL_MAX)
+            try:
+                body = self.client.get_json(f"/report/pdf/{rid}")
+            except ApiError as exc:
+                if exc.status == 404 and time.monotonic() - started < 120:
+                    continue
+                raise
+            status = str(body.get("status", "")).upper()
+            if status == "COMPLETE":
+                url = body.get("downloadUrl") or body.get("download_url")
+                if not isinstance(url, str) or not url:
+                    raise ApiError(None, "report COMPLETE but no downloadUrl in the response")
+                return url
+            if status in ("ERROR", "CANCELLED"):
+                raise ApiError(None, f"Veracode reported report status {status}")
+            if time.monotonic() > deadline:
+                raise ApiError(
+                    None,
+                    f"report not ready after {self.opts.timeout_minutes} min (request {rid}); raise --timeout",
+                )
+
+    def download(self, url: str, dest: Path) -> int:
+        full = url if url.startswith(("http://", "https://")) else urljoin(self.client.base + "/", url.lstrip("/"))
+        same_host = urlparse(full).netloc.lower() == urlparse(self.client.base).netloc.lower()
+        resp = self.client.request("GET", full, signed=same_host, stream=True, timeout=300)
+        tmp = dest.with_name(dest.name + ".part")
+        size = 0
+        try:
+            with open(tmp, "wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        fh.write(chunk)
+                        size += len(chunk)
+            with open(tmp, "rb") as fh:
+                head = fh.read(5)
+            if head != b"%PDF-":
+                ctype = resp.headers.get("Content-Type", "unknown")
+                raise ApiError(None, f"download is not a PDF (Content-Type {ctype}, {size} bytes)")
+            os.replace(tmp, dest)
+        finally:
+            resp.close()
+            if tmp.exists():
+                tmp.unlink()
+        return size
+
+    def generate(self, target: Target, index: int, total: int) -> Result:
+        tag = f"[{index}/{total}] {target.name}"
+        types = target.scan_types
+        result = Result(target.name, "FAILED", scan_types=",".join(t.lower() for t in types or []), explicit=target.explicit)
+        started = time.monotonic()
+        try:
+            if self.stop.is_set():
+                raise ApiError(None, "not started (run stopped)")
+            payload = build_payload(int(target.app["id"]), self.opts, types)
+            resp = self.client.request("POST", "/report/pdf", json_body=payload, headers=self.headers())
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
+            rid = body.get("request_id") if isinstance(body, dict) else None
+            if not rid:
+                raise ApiError(resp.status_code, "no request_id in the submit response")
+            result.request_id = str(rid)
+            if not self.quiet:
+                self.log(f"{tag}: submitted ({result.scan_types or 'default scan types'})")
+            deadline = started + self.opts.timeout_minutes * 60
+            url = self.poll(result.request_id, deadline, started)
+            dest = self.file_for(target)
+            try:
+                size = self.download(url, dest)
+            except ApiError as exc:
+                if exc.message == "interrupted" or self.stop.is_set():
+                    raise
+                url = self.poll(result.request_id, time.monotonic() + 120, time.monotonic())
+                size = self.download(url, dest)
+            result.status, result.file = "GENERATED", str(dest)
+            result.detail = f"{size // 1024} KB"
+            self.log(f"{tag}: saved {dest.name} ({result.detail})")
+        except FatalError as exc:
+            self.fatal = str(exc)
+            self.stop.set()
+            result.detail = str(exc)
+        except ApiError as exc:
+            msg = exc.message
+            if exc.status == 403:
+                msg += " - the account needs the Results API role (API user) and team access to this app"
+            elif exc.status == 404 and not result.request_id:
+                msg += " - app not found or no access"
+            result.detail = msg
+            self.log(f"{tag}: FAILED - {msg}")
+        except OSError as exc:
+            result.detail = f"cannot write report: {exc.strerror or exc}"
+            self.log(f"{tag}: FAILED - {result.detail}")
+        result.seconds = round(time.monotonic() - started, 1)
+        return result
+
+    def run(self, targets: List[Target]) -> List[Result]:
+        work = [t for t in targets if not t.skip]
+        results: List[Result] = [
+            Result(t.name, "SKIPPED", detail=t.skip, explicit=t.explicit) for t in targets if t.skip
+        ]
+        if not work:
+            return results
+        self.log(f"Generating {len(work)} report(s), {self.parallel} at a time...")
+        pool = ThreadPoolExecutor(max_workers=self.parallel)
+        futures = {pool.submit(self.generate, t, i, len(work)): t for i, t in enumerate(work, 1)}
+        pending = set(futures)
+        try:
+            while pending:
+                done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                results.extend(f.result() for f in done)
+        except KeyboardInterrupt:
+            self.interrupted = True
+            self.stop.set()
+            self.log("Interrupted. Writing the summary...")
+            for fut in pending:
+                fut.cancel()
+            for fut in pending:
+                t = futures[fut]
+                if fut.cancelled():
+                    results.append(Result(t.name, "FAILED", detail="interrupted", explicit=t.explicit))
+                else:
+                    try:
+                        results.append(fut.result(timeout=10))
+                    except Exception:
+                        results.append(Result(t.name, "FAILED", detail="interrupted", explicit=t.explicit))
+        pool.shutdown(wait=not self.interrupted)
+        return results
+
+
+def write_summary(results: List[Result], out_dir: Path) -> Path:
+    path = out_dir / "summary.csv"
+    rows = sorted(results, key=lambda r: (r.status != "FAILED", r.status != "SKIPPED", r.name.lower()))
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["app", "status", "file", "scan_types", "request_id", "seconds", "detail"])
+        for r in rows:
+            writer.writerow([r.name, r.status, Path(r.file).name if r.file else "", r.scan_types, r.request_id, r.seconds, r.detail])
+    return path
+
+
+def write_github_summary(results: List[Result]) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if not path:
+        return
+
+    def cell(text: str) -> str:
+        return str(text).replace("|", "\\|").replace("\n", " ").replace("<", "&lt;")
+
+    lines = ["## Veracode PDF reports", "", "| Application | Status | File | Detail |", "|---|---|---|---|"]
+    for r in sorted(results, key=lambda r: (r.status != "FAILED", r.status != "SKIPPED", r.name.lower())):
+        lines.append(f"| {cell(r.name)} | {r.status} | {cell(Path(r.file).name if r.file else '')} | {cell(r.detail)} |")
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def print_summary(results: List[Result]) -> None:
+    counts: Dict[str, int] = {}
+    for r in results:
+        counts[r.status] = counts.get(r.status, 0) + 1
+    labels = {"GENERATED": "generated", "DRY_RUN": "ready (dry run)", "SKIPPED": "skipped", "FAILED": "failed"}
+    print("")
+    print("Summary: " + ", ".join(f"{counts[k]} {v}" for k, v in labels.items() if counts.get(k)))
+    problems = [r for r in results if r.status in ("FAILED", "SKIPPED")]
+    if problems:
+        width = min(max(len(r.name) for r in problems), 50)
+        for r in sorted(problems, key=lambda r: (r.status, r.name.lower())):
+            mark = " (named explicitly)" if r.explicit else ""
+            print(f"  {r.status:<8} {r.name[:50]:<{width}}  {r.detail}{mark}")
+
+
+def exit_code(results: List[Result]) -> int:
+    if any(r.status == "FAILED" for r in results):
+        return EXIT_PARTIAL
+    if any(r.status == "SKIPPED" and r.explicit for r in results):
+        return EXIT_PARTIAL
+    return EXIT_OK
+
+
+def resolve_sections(preset: str, include: List[str], exclude: List[str]) -> List[str]:
+    unknown = [s for s in include + exclude if s not in SECTIONS]
+    if unknown:
+        raise FatalError(f"Unknown section(s): {', '.join(unknown)}. Run with --list-sections to see them.")
+    chosen = set(PRESETS[preset][0]) | set(include)
+    chosen -= set(exclude)
+    if not chosen:
+        raise FatalError("No report sections left. Pick a preset or --include at least one section.")
+    return [s for s in SECTIONS if s in chosen]
+
+
+def parse_scan_types(text: str) -> Optional[List[str]]:
+    if text.strip().lower() == "auto":
+        return None
+    types = []
+    for part in split_list([text]):
+        up = part.upper()
+        if up not in SCAN_TYPES:
+            raise FatalError(f"Unknown scan type '{part}'. Use auto or any of: static, dynamic, manual, sca.")
+        if up not in types:
+            types.append(up)
+    if not types:
+        raise FatalError("--scan-types is empty. Use auto or any of: static, dynamic, manual, sca.")
+    return types
+
+
+def map_credentials() -> None:
+    for std, lib in (("VERACODE_API_ID", "VERACODE_API_KEY_ID"), ("VERACODE_API_KEY", "VERACODE_API_KEY_SECRET")):
+        if os.environ.get(std) and not os.environ.get(lib):
+            os.environ[lib] = os.environ[std]
+
+
+def credential_region() -> str:
+    try:
+        key_id, _ = get_credentials()
+        return get_region_for_api_credential(key_id)
+    except (VeracodeCredentialsError, OSError, KeyError, ValueError, TypeError) as exc:
+        raise FatalError(CREDENTIALS_HELP) from exc
+
+
+def base_url(region: str) -> str:
+    override = os.environ.get("VERACODE_API_BASE_URL", "").strip()
+    if override:
+        return override.rstrip("/")
+    wanted = region.lower()
+    if wanted == "auto":
+        detected = credential_region()
+        wanted = {"eu": "eu", "fedramp": "federal"}.get(detected, "us")
+    key = REGION_ALIASES.get(wanted)
+    if key == "federal":
+        raise FatalError("The Custom PDF API isn't available in the US Federal region.")
+    if key not in REGIONS:
+        raise FatalError(f"Unknown region '{region}'. Use auto, us or eu.")
+    return REGIONS[key]
+
+
+def default_timezone() -> str:
+    tz = os.environ.get("TZ", "").strip()
+    return tz if re.fullmatch(r"[A-Za-z_]+(/[A-Za-z0-9_+-]+)+|UTC", tz) else ""
+
+
+def quote(arg: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9._/:=,+-]+", arg):
+        return arg
+    return '"' + arg.replace('"', '\\"') + '"'
+
+
+def list_sections() -> None:
+    print("Sections (use with --include / --exclude):")
+    width = max(len(s) for s in SECTIONS)
+    for key, (_, label) in SECTIONS.items():
+        needs = f"  [only with {SECTION_SCAN_TYPE[key].lower()} scans]" if key in SECTION_SCAN_TYPE else ""
+        print(f"  {key:<{width}}  {label}{needs}")
+    print("")
+    print("Presets (use with --preset):")
+    for name, (secs, label) in PRESETS.items():
+        print(f"  {name:<12} {label}")
+        if name != "full":
+            print(f"  {'':<12} = {', '.join(secs)}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="pdf_report.py",
+        description="Download Veracode Custom PDF reports for one or many application profiles. "
+        "Run with no arguments for interactive mode.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Examples:\n"
+        "  python pdf_report.py\n"
+        "  python pdf_report.py --app \"Payments API\" --preset executive\n"
+        "  python pdf_report.py --collection \"PCI Apps\" --severity high --output reports\n"
+        "  python pdf_report.py --team Payments --scanned-within 90d --dry-run\n",
+    )
+    g = p.add_argument_group("Pick applications (combine freely; each adds apps)")
+    g.add_argument("--app", "-a", action="append", metavar="NAME", help="Application profile name (repeatable)")
+    g.add_argument("--apps-file", metavar="FILE", help="Text file with one application name per line (# for comments)")
+    g.add_argument("--collection", "-c", action="append", metavar="NAME", help="Every application in a collection (repeatable)")
+    g.add_argument("--match", "-m", action="append", metavar="PATTERN", help="Application names matching a pattern, e.g. 'payments-*' (repeatable)")
+    f = p.add_argument_group("Narrow the selection (alone, they pick from every application)")
+    f.add_argument("--team", action="append", metavar="NAME", help="Only applications assigned to this team (repeatable, comma-separated)")
+    f.add_argument("--business-unit", action="append", metavar="NAME", help="Only applications in this business unit (repeatable)")
+    f.add_argument("--tag", action="append", metavar="TAG", help="Only applications with this tag (repeatable, comma-separated)")
+    f.add_argument("--scanned-within", type=parse_duration, metavar="AGE", help="Only applications whose latest published scan is newer than AGE: 30m, 12h, 90d")
+    r = p.add_argument_group("Report content")
+    r.add_argument("--preset", "-p", choices=list(PRESETS), default="full", help="Starting set of sections (default: full)")
+    r.add_argument("--include", action="append", metavar="SECTIONS", help="Add sections to the preset (comma-separated)")
+    r.add_argument("--exclude", action="append", metavar="SECTIONS", help="Remove sections from the preset (comma-separated)")
+    r.add_argument("--severity", "-s", choices=SEVERITIES, default="all", help="Lowest finding severity to include (default: all)")
+    r.add_argument("--scan-types", default="auto", metavar="TYPES", help="auto (default: every scan type the app has) or any of static,dynamic,manual,sca")
+    r.add_argument("--all-findings", action="store_true", help="List every finding, not only findings that affect policy")
+    r.add_argument("--sca-only", action="store_true", help="SCA-only report (Veracode's standalone SCA mode)")
+    r.add_argument("--timezone", default=default_timezone(), metavar="ZONE", help="Time zone for report dates, e.g. America/New_York (default: TZ env var, else UTC)")
+    r.add_argument("--list-sections", action="store_true", help="Show sections and presets, then exit")
+    o = p.add_argument_group("Run options")
+    o.add_argument("--output", "-o", metavar="DIR", help="Folder for the PDFs and summary.csv (default: pdf_reports/<date_time>)")
+    o.add_argument("--region", "-r", default="auto", help="auto (default: read from your API credentials), us or eu. Not available in the US Federal region")
+    o.add_argument("--parallel", type=int, default=4, metavar="N", help="Reports generated at the same time, 1-10 (default: 4)")
+    o.add_argument("--timeout", type=int, default=30, metavar="MIN", help="Minutes to wait for each report (default: 30)")
+    o.add_argument("--dry-run", action="store_true", help="Show which apps and settings would be used; generate nothing")
+    o.add_argument("--interactive", "-i", action="store_true", help="Start the interactive menus even when flags are given")
+    o.add_argument("--quiet", "-q", action="store_true", help="Print only saved files, failures and the summary")
+    o.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    return p
+
+
+def options_from_args(args: argparse.Namespace) -> ReportOptions:
+    if not 1 <= args.parallel <= 10:
+        raise FatalError("--parallel must be between 1 and 10.")
+    if not 1 <= args.timeout <= 240:
+        raise FatalError("--timeout must be between 1 and 240 minutes.")
+    sections = resolve_sections(args.preset, split_list(args.include), split_list(args.exclude))
+    return ReportOptions(
+        sections=sections,
+        severity=args.severity,
+        scan_types=parse_scan_types(args.scan_types),
+        all_findings=args.all_findings,
+        sca_only=args.sca_only,
+        timezone=(args.timezone or "").strip(),
+        timeout_minutes=args.timeout,
+    )
+
+
+def selection_from_args(args: argparse.Namespace) -> Selection:
+    names = list(args.app or [])
+    if args.apps_file:
+        from_file = read_apps_file(args.apps_file)
+        if not from_file:
+            raise FatalError(f"Apps file {args.apps_file} has no application names.")
+        names.extend(from_file)
+    return Selection(
+        names=[n.strip() for n in names if n.strip()],
+        collections=[c.strip() for c in args.collection or [] if c.strip()],
+        patterns=[m.strip() for m in args.match or [] if m.strip()],
+        teams=split_list(args.team),
+        business_units=[b.strip() for b in args.business_unit or [] if b.strip()],
+        tags=split_list(args.tag),
+        scanned_within=args.scanned_within,
+    )
+
+
+def print_plan(targets: List[Target], opts: ReportOptions) -> List[Result]:
+    results = []
+    ready = [t for t in targets if not t.skip]
+    print("")
+    print(f"Dry run: {len(ready)} report(s) would be generated, {len(targets) - len(ready)} skipped.")
+    print(f"Severity: {opts.severity}   Findings: {'all' if opts.all_findings else 'impacting policy'}   "
+          f"Time zone: {opts.timezone or 'UTC'}")
+    for t in targets:
+        if t.skip:
+            results.append(Result(t.name, "SKIPPED", detail=t.skip, explicit=t.explicit))
+            continue
+        types = ",".join(x.lower() for x in t.scan_types) if t.scan_types else "default (static)"
+        secs = effective_sections(opts, t.scan_types)
+        print(f"  {t.name}  (id {t.app['id']})")
+        print(f"      scan types: {types}  [{t.scan_types_note}]")
+        print(f"      sections:   {', '.join(secs)}")
+        results.append(Result(t.name, "DRY_RUN", scan_types=types, explicit=t.explicit))
+    return results
+
+
+def execute(client: Client, sel: Selection, opts: ReportOptions, out: Optional[str], parallel: int, dry_run: bool, quiet: bool, targets: Optional[List[Target]] = None) -> int:
+    log = (lambda m: None) if quiet else (lambda m: print(m, flush=True))
+    if targets is None:
+        targets = resolve_targets(Inventory(client), sel, opts, log)
+    if not targets:
+        print("No applications matched the selection.", file=sys.stderr)
+        return EXIT_FATAL
+    if dry_run:
+        results = print_plan(targets, opts)
+        print_summary(results)
+        return exit_code(results)
+    out_dir = Path(out) if out else Path("pdf_reports") / datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        probe = out_dir / ".write_test"
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError as exc:
+        raise FatalError(f"Cannot write to output folder {out_dir}: {exc.strerror or exc}") from exc
+    runner = Runner(client, opts, out_dir, parallel, quiet)
+    results = runner.run(targets)
+    summary = write_summary(results, out_dir)
+    write_github_summary(results)
+    print_summary(results)
+    print(f"\nReports: {out_dir}\nSummary: {summary}")
+    if runner.fatal:
+        print(f"\nStopped: {runner.fatal}", file=sys.stderr)
+        return EXIT_FATAL
+    if runner.interrupted:
+        return EXIT_INTERRUPTED
+    return exit_code(results)
+
+
+class Interactive:
+    PAGE = 20
+
+    def __init__(self, client: Client, args: argparse.Namespace) -> None:
+        self.client = client
+        self.args = args
+        self.inv = Inventory(client)
+
+    def ask(self, prompt: str, default: str = "") -> str:
+        suffix = f" [{default}]" if default else ""
+        sep = " " if prompt.endswith(">") else ": "
+        try:
+            value = input(f"{prompt}{suffix}{sep}").strip()
+        except EOFError:
+            raise KeyboardInterrupt
+        return value or default
+
+    def yes(self, prompt: str, default: bool = True) -> bool:
+        answer = self.ask(prompt + (" (Y/n)" if default else " (y/N)")).lower()
+        return default if not answer else answer.startswith("y")
+
+    def menu(self, title: str, options: List[Tuple[str, str]], default: str = "") -> str:
+        print(f"\n{title}")
+        for key, label in options:
+            print(f"  {key}. {label}")
+        keys = [k for k, _ in options]
+        while True:
+            choice = self.ask("Choose", default)
+            if choice in keys:
+                return choice
+            print("  Type one of: " + ", ".join(keys))
+
+    def pick(self, title: str, items: List[Tuple[str, str]], multi: bool) -> List[str]:
+        selected: List[str] = []
+        flt = ""
+        page = 0
+        while True:
+            view = [it for it in items if flt.lower() in it[0].lower()]
+            pages = max((len(view) - 1) // self.PAGE + 1, 1)
+            page = min(page, pages - 1)
+            chunk = view[page * self.PAGE:(page + 1) * self.PAGE]
+            print(f"\n{title}" + (f"  (filter: '{flt}')" if flt else "") + f"  page {page + 1}/{pages}, {len(view)} shown")
+            for i, (name, info) in enumerate(chunk, 1 + page * self.PAGE):
+                mark = "[x] " if name in selected else "[ ] " if multi else ""
+                print(f"  {mark}{i:>3}. {name}" + (f"  - {info}" if info else ""))
+            if multi:
+                print(f"  {len(selected)} selected. Numbers (1,3,5-8) toggle | text filters | a = all shown | n/p page | c clear filter | d done | q cancel")
+            else:
+                print("  Number picks | text filters | n/p page | c clear filter | q cancel")
+            raw = self.ask(">")
+            cmd = raw.lower()
+            if cmd in ("q", "0"):
+                return []
+            if cmd == "n":
+                page += 1 if page + 1 < pages else 0
+                continue
+            if cmd == "p":
+                page = max(page - 1, 0)
+                continue
+            if cmd == "c":
+                flt, page = "", 0
+                continue
+            if multi and cmd == "d":
+                if selected:
+                    return selected
+                print("  Nothing selected yet.")
+                continue
+            if multi and cmd == "a":
+                for name, info in view:
+                    if name not in selected and "no published scan" not in info:
+                        selected.append(name)
+                continue
+            nums = self.parse_numbers(raw, len(view))
+            if nums is None:
+                if raw:
+                    flt, page = raw, 0
+                continue
+            if not nums:
+                continue
+            if not multi:
+                return [view[nums[0] - 1][0]]
+            for n in nums:
+                name, info = view[n - 1]
+                if name in selected:
+                    selected.remove(name)
+                elif "no published scan" in info:
+                    print(f"  {name} has no published scan, skipped.")
+                else:
+                    selected.append(name)
+
+    @staticmethod
+    def parse_numbers(raw: str, limit: int) -> Optional[List[int]]:
+        if not raw or not re.fullmatch(r"[\d,\s-]+", raw):
+            return None
+        nums: List[int] = []
+        for part in raw.replace(" ", "").split(","):
+            if not part:
+                continue
+            m = re.fullmatch(r"(\d+)(?:-(\d+))?", part)
+            if not m:
+                return None
+            lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+            for n in range(min(lo, hi), max(lo, hi) + 1):
+                if 1 <= n <= limit and n not in nums:
+                    nums.append(n)
+        if not nums:
+            print(f"  Numbers must be between 1 and {limit}.")
+            return []
+        return nums
+
+    def app_info(self, app: dict) -> str:
+        scans = published_scans(app)
+        if scans is not None and not scans:
+            return "no published scan"
+        when = last_scan_date(app)
+        return f"scanned {when:%Y-%m-%d}" if when else ""
+
+    def grouped(self, values: Callable[[dict], List[str]]) -> List[Tuple[str, str]]:
+        counts: Dict[str, int] = {}
+        for app in self.inv.all():
+            for v in values(app):
+                counts[v] = counts.get(v, 0) + 1
+        return [(k, f"{counts[k]} app(s)") for k in sorted(counts, key=str.lower)]
+
+    def choose_apps(self, sel: Selection, picked: List[str], cmd: List[str]) -> bool:
+        choice = self.menu(
+            "STEP 1 - Choose applications",
+            [
+                ("1", "Search and pick applications"),
+                ("2", "Every application in a collection"),
+                ("3", "Every application of a team"),
+                ("4", "Every application in a business unit"),
+                ("5", "Every application with a tag"),
+                ("6", "Applications whose name matches a pattern"),
+                ("0", "Exit"),
+            ],
+        )
+        if choice == "0":
+            raise KeyboardInterrupt
+        print("Loading applications...")
+        apps = self.inv.all()
+        if not apps:
+            raise FatalError("This account can't see any application profiles.")
+        if choice == "1":
+            names = self.pick("Applications", [(app_name(a), self.app_info(a)) for a in sorted(apps, key=lambda a: app_name(a).lower())], True)
+            for n in names:
+                if n not in picked:
+                    picked.append(n)
+                    sel.names.append(n)
+            return bool(names)
+        if choice == "2":
+            print("Loading collections...")
+            colls = sorted({str(c.get("name", "")).strip() for c in self.inv.collections() if c.get("name")}, key=str.lower)
+            if not colls:
+                print("  No collections visible to this account.")
+                return False
+            got = self.pick("Collections", [(c, "") for c in colls], False)
+            sel.collections += got
+            cmd += [f"--collection {quote(g)}" for g in got]
+            return bool(got)
+        if choice in ("3", "4", "5"):
+            getter, flag, target = {
+                "3": (app_teams, "--team", sel.teams),
+                "4": (lambda a: [app_business_unit(a)] if app_business_unit(a) else [], "--business-unit", sel.business_units),
+                "5": (app_tags, "--tag", sel.tags),
+            }[choice]
+            items = self.grouped(getter)
+            if not items:
+                print("  None found on the application profiles.")
+                return False
+            got = self.pick({"3": "Teams", "4": "Business units", "5": "Tags"}[choice], items, False)
+            target += got
+            cmd += [f"{flag} {quote(g)}" for g in got]
+            return bool(got)
+        pattern = self.ask("Name pattern (* matches anything, e.g. payments-*)")
+        if not pattern:
+            return False
+        hits = [app_name(a) for a in apps if fnmatch.fnmatchcase(app_name(a).lower(), pattern.lower())]
+        print(f"  {len(hits)} match: " + ", ".join(hits[:10]) + (" ..." if len(hits) > 10 else ""))
+        if hits:
+            sel.patterns.append(pattern)
+            cmd.append(f"--match {quote(pattern)}")
+        return bool(hits)
+
+    def choose_sections(self, cmd: List[str]) -> List[str]:
+        names = list(PRESETS)
+        choice = self.menu(
+            "STEP 2 - Report content",
+            [(str(i), f"{n:<12} {PRESETS[n][1]}") for i, n in enumerate(names, 1)],
+            "1",
+        )
+        preset = names[int(choice) - 1]
+        chosen = list(PRESETS[preset][0])
+        keys = list(SECTIONS)
+        while True:
+            print("\nSections (numbers switch them on/off, Enter when done):")
+            for i, key in enumerate(keys, 1):
+                mark = "x" if key in chosen else " "
+                print(f"  [{mark}] {i:>2}. {key:<21} {SECTIONS[key][1]}")
+            raw = self.ask(">")
+            if not raw:
+                if chosen:
+                    break
+                print("  Switch on at least one section.")
+                continue
+            nums = self.parse_numbers(raw, len(keys))
+            if not nums:
+                print("  Type section numbers, e.g. 3,5")
+                continue
+            for n in nums:
+                key = keys[n - 1]
+                if key in chosen:
+                    chosen.remove(key)
+                else:
+                    chosen.append(key)
+        base = set(PRESETS[preset][0])
+        if preset != "full":
+            cmd.append(f"--preset {preset}")
+        added = [k for k in keys if k in chosen and k not in base]
+        removed = [k for k in keys if k in base and k not in chosen]
+        if added:
+            cmd.append("--include " + ",".join(added))
+        if removed:
+            cmd.append("--exclude " + ",".join(removed))
+        return [k for k in keys if k in chosen]
+
+    def run(self) -> int:
+        print(f"Veracode PDF Report Fetcher {VERSION}   API: {self.client.base}")
+        sel = Selection()
+        picked: List[str] = []
+        cmd: List[str] = ["python pdf_report.py"]
+        while True:
+            if self.choose_apps(sel, picked, cmd) and not self.yes("Add more applications?", False):
+                break
+        sections = self.choose_sections(cmd)
+        sev = self.menu("STEP 3 - Lowest severity to include", [(str(i), s) for i, s in enumerate(SEVERITIES, 1)], "1")
+        severity = SEVERITIES[int(sev) - 1]
+        if severity != "all":
+            cmd.append(f"--severity {severity}")
+        all_findings = self.menu(
+            "Which findings?", [("1", "Only findings that affect policy (Veracode default)"), ("2", "Every finding")], "1"
+        ) == "2"
+        if all_findings:
+            cmd.append("--all-findings")
+        types_raw = self.ask("Scan types: auto, or a list like static,sca", "auto")
+        scan_types = parse_scan_types(types_raw)
+        if scan_types:
+            cmd.append("--scan-types " + ",".join(t.lower() for t in scan_types))
+        opts = ReportOptions(sections, severity, scan_types, all_findings, False, (self.args.timezone or "").strip(), self.args.timeout)
+        targets = resolve_targets(self.inv, sel, opts, lambda m: print(m, flush=True))
+        ready = [t for t in targets if not t.skip]
+        print(f"\n{len(ready)} report(s) to generate" + (f", {len(targets) - len(ready)} skipped" if len(ready) != len(targets) else ""))
+        for t in targets:
+            print(f"  {'-' if t.skip else '+'} {t.name}" + (f"  (skipped: {t.skip})" if t.skip else ""))
+        if not ready:
+            print("Nothing to generate.")
+            return EXIT_PARTIAL
+        default_out = self.args.output or str(Path("pdf_reports") / datetime.now().strftime("%Y-%m-%d_%H%M%S"))
+        out = self.ask("Output folder", default_out)
+        if picked:
+            if len(picked) <= 5:
+                cmd[1:1] = [f"--app {quote(n)}" for n in picked]
+            else:
+                Path(out).mkdir(parents=True, exist_ok=True)
+                apps_txt = Path(out) / "apps.txt"
+                apps_txt.write_text("\n".join(picked) + "\n", encoding="utf-8")
+                cmd.insert(1, f"--apps-file {quote(str(apps_txt))}")
+        print("\nSame run without menus (for scripts and CI):")
+        print("  " + " ".join(cmd + [f"--output {quote(out)}"]))
+        if not self.yes(f"\nGenerate {len(ready)} report(s) now?"):
+            return EXIT_OK
+        return execute(self.client, sel, opts, out, self.args.parallel, False, self.args.quiet, targets)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.list_sections:
+        list_sections()
+        return EXIT_OK
+    client: Optional[Client] = None
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(errors="replace")
+        map_credentials()
+        sel = selection_from_args(args)
+        opts = options_from_args(args)
+        credential_region()
+        client = Client(base_url(args.region))
+        interactive = args.interactive or (sel.empty() and sys.stdin.isatty())
+        if interactive:
+            return Interactive(client, args).run()
+        if sel.empty():
+            raise FatalError("No applications selected. Use --app, --apps-file, --collection, --match, "
+                             "--team, --business-unit or --tag, or run in a terminal for interactive mode.")
+        return execute(client, sel, opts, args.output, args.parallel, args.dry_run, args.quiet)
+    except FatalError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
+    except ApiError as exc:
+        hint = ""
+        if exc.status == 403:
+            hint = " The account needs the Results API role (API user) or Executive/Reviewer/Security Lead (UI user)."
+        print(f"Error: Veracode API request failed: {exc.message}.{hint}", file=sys.stderr)
+        return EXIT_FATAL
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return EXIT_INTERRUPTED
+    finally:
+        if client is not None:
+            client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

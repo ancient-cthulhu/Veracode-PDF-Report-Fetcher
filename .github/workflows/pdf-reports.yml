@@ -1,0 +1,107 @@
+name: Veracode PDF reports
+
+on:
+  schedule:
+    - cron: "0 6 1 * *"
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Application name
+        required: false
+      collection:
+        description: Collection name
+        required: false
+      team:
+        description: Team name
+        required: false
+      tag:
+        description: Application tag
+        required: false
+      match:
+        description: Name pattern, e.g. payments-*
+        required: false
+      preset:
+        description: Report sections
+        type: choice
+        options: [full, executive, developer, mitigations]
+        default: full
+      severity:
+        description: Lowest severity to include
+        type: choice
+        options: [all, very-high, high, medium, low, very-low]
+        default: all
+      dry_run:
+        description: Only show what would be generated
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: veracode-pdf-reports
+  cancel-in-progress: false
+
+jobs:
+  reports:
+    if: github.event_name != 'schedule' || github.repository != 'ancient-cthulhu/Veracode-PDF-Report-Fetcher'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate reports
+        env:
+          VERACODE_API_ID: ${{ secrets.VERACODE_API_ID }}
+          VERACODE_API_KEY: ${{ secrets.VERACODE_API_KEY }}
+          IN_APP: ${{ inputs.app }}
+          IN_COLLECTION: ${{ inputs.collection }}
+          IN_TEAM: ${{ inputs.team }}
+          IN_TAG: ${{ inputs.tag }}
+          IN_MATCH: ${{ inputs.match }}
+          IN_PRESET: ${{ inputs.preset }}
+          IN_SEVERITY: ${{ inputs.severity }}
+          IN_DRY_RUN: ${{ inputs.dry_run }}
+          VAR_COLLECTION: ${{ vars.PDF_REPORT_COLLECTION }}
+          VAR_TEAM: ${{ vars.PDF_REPORT_TEAM }}
+          VAR_TAG: ${{ vars.PDF_REPORT_TAG }}
+          VAR_MATCH: ${{ vars.PDF_REPORT_MATCH }}
+          VAR_PRESET: ${{ vars.PDF_REPORT_PRESET }}
+          VAR_SEVERITY: ${{ vars.PDF_REPORT_SEVERITY }}
+          VAR_SCANNED_WITHIN: ${{ vars.PDF_REPORT_SCANNED_WITHIN }}
+        run: |
+          prefix=VAR_
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then prefix=IN_; fi
+          get() { local name="${prefix}$1"; printf '%s' "${!name}"; }
+
+          args=(--output reports)
+          v=$(get APP);            [ -n "$v" ] && args+=(--app "$v")
+          v=$(get COLLECTION);     [ -n "$v" ] && args+=(--collection "$v")
+          v=$(get TEAM);           [ -n "$v" ] && args+=(--team "$v")
+          v=$(get TAG);            [ -n "$v" ] && args+=(--tag "$v")
+          v=$(get MATCH);          [ -n "$v" ] && args+=(--match "$v")
+          v=$(get PRESET);         [ -n "$v" ] && args+=(--preset "$v")
+          v=$(get SEVERITY);       [ -n "$v" ] && args+=(--severity "$v")
+          v=$(get SCANNED_WITHIN); [ -n "$v" ] && args+=(--scanned-within "$v")
+          if [ "$prefix" = "VAR_" ] && [ -f apps.txt ]; then args+=(--apps-file apps.txt); fi
+          if [ "$(get DRY_RUN)" = "true" ]; then args+=(--dry-run); fi
+
+          python pdf_report.py "${args[@]}"
+
+      - name: Upload reports
+        if: ${{ !cancelled() && inputs.dry_run != true }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: veracode-pdf-reports-${{ github.run_number }}
+          path: reports/
+          if-no-files-found: ignore
+          retention-days: 30
